@@ -1049,6 +1049,66 @@ class AgentRunTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already has files"):
             pudding.start(busy, "https://example.com", "1.00", None)
 
+    def test_outcomes_are_counted_against_what_the_run_knew_and_shown_beside_each_search(self):
+        posts, query = {}, PLAN["linkedin_queries"][0]
+        urls = [POST["url"].replace("0001", f"000{n}") for n in range(1, 6)]
+        authors = [{**POST, "author": f"Person {n}", "profile": f"https://www.linkedin.com/in/p{n}", "url": url}
+                   for n, url in enumerate(urls)]
+        pudding.add_posts(posts, authors, query)
+        grade = lambda fit: {"verdict": "prospect", "fit": fit, "why": "Own team.", "quote": "We switched off Tool1 in March."}
+        roles = ["CEO", "CEO", "Engineer", "Engineer", "Engineer"]
+        self.write("posts.json", posts)
+        self.write("grades.json", {key: grade("strong" if n < 2 else "look") for n, key in enumerate(posts)})
+        self.write("people.json", {key: {"channel": "linkedin", "source_url": post["url"], "hold": None, "profile_url": post["profile"],
+                                         "verified": {"name": post["author"], "role": roles[n], "company": f"Firm {n}",
+                                                      "role_basis": "current role", "other_roles": []}}
+                                   for n, (key, post) in enumerate(posts.items())})
+        sheet = self.project / "sent.csv"
+        sheet.write_text("Name,LinkedIn,Outcome\n"
+                         "A,https://www.linkedin.com/in/p0/,\n"
+                         "B,https://linkedin.com/in/p1,Accepted\n"
+                         "C,https://www.linkedin.com/in/p2,replied\n"
+                         "D,https://www.linkedin.com/in/p3,Replied \n"
+                         "E,https://www.linkedin.com/in/someone-else,replied\n"
+                         "F,no link here,replied\n")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            pudding.outcomes(self.project, sheet, [self.project / "not-a-run"])
+        report = (self.project / "outcomes.md").read_text()
+        self.assertIn("4 people from your file are on these runs' shortlists: 1 accepted, 2 replied.", report)
+        self.assertIn("| | Contacted | Accepted | Replied |", report)
+        self.assertIn("| strong | 2 | 1 (50%) | 0 (0%) |", report)
+        self.assertIn("| look | 2 | 0 (0%) | 2 (100%) |", report)
+        self.assertIn("| executive or head | 2 | 1 (50%) | 0 (0%) |", report)
+        self.assertIn("| everyone else | 2 | 0 (0%) | 2 (100%) |", report)
+        self.assertIn(f"| `{query}` | 4 | 1 (25%) | 2 (50%) |", report)
+        self.assertIn("## Place on the shortlist", report)
+        self.assertNotIn("## Market", report)  # The plan names no markets.
+        said = output.getvalue()
+        self.assertIn("4 of the 5 people in the file", said)
+        self.assertIn("1 were not found on a shortlist", said)
+        self.assertIn("1 rows had no LinkedIn profile link", said)
+        self.assertIn("1 folders could not be read as runs", said)
+        # It only counts: the shortlist is in the same order with or without it.
+        self.assertFalse((self.project / "shortlist.csv").exists())
+        # The next run's feedback shows what happened beside the search that found them.
+        earlier, folder = self.project, tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.project = Path(folder.name)
+        self.write("project.json", {"url": "https://example.com/", "budget_micro": 1, "window_days": 45, "created": "2026-11-11"})
+        pudding.carry_over(self.project, earlier)
+        feedback = (self.project / "feedback.md").read_text()
+        self.assertIn(f"- `{query}`: 5 posts, 5 prospects, 5 on the shortlist; of 4 contacted, 1 accepted, 2 replied", feedback)
+        self.assertIn('- `"Tool1" "we switched"`: 0 posts, 0 prospects, 0 on the shortlist\n', feedback)
+        # A file that can't be counted says what it needs.
+        for text, error in (("LinkedIn\nhttps://www.linkedin.com/in/p0\n", "column called outcome"),
+                            ("Outcome\nreplied\n", "no LinkedIn profile links"),
+                            ("LinkedIn,Outcome\n" + "".join(f"https://www.linkedin.com/in/p{n},o{n}\n" for n in range(7)), "six or fewer"),
+                            ("LinkedIn,Outcome\nhttps://www.linkedin.com/in/nobody,replied\n", "None of the people")):
+            sheet.write_text(text)
+            with self.assertRaisesRegex(ValueError, error):
+                pudding.outcomes(earlier, sheet)
+
     def test_a_second_run_skips_people_already_seen_and_learns_from_answers(self):
         posts = {}
         other = {**POST, "author": "Bo New", "profile": "https://www.linkedin.com/in/bo", "url": POST["url"].replace("0001", "0005")}

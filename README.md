@@ -196,6 +196,7 @@ Your agent runs these from [the playbook](docs/playbook.md).
 | `enrich` | Find work email for your yes answers. `--all` covers everyone worth contacting. |
 | `budget USD` | Raise this run's cap. |
 | `status` | Show the counts and spend. |
+| `outcomes FILE` | Count what happened after contact against what each run knew about the person. Free. `--with DIR…` adds other run folders. |
 
 ## Development
 

@@ -121,7 +121,7 @@ python3 pudding.py --project ~/pudding-runs/acme/2026-11-17 start https://exampl
 `--previous` makes this a follow-up. Pudding then:
 
 - copies last time's `plan.json`, with the user's target customers and markets, so you revise a plan instead of writing one and ask nothing again;
-- writes `feedback.md`: what the reviewer said yes and no to, and what each search found last time;
+- writes `feedback.md`: what the reviewer said yes and no to, what each search found last time, and what happened to the people it found, if the user recorded that with `outcomes`;
 - reads only posts since the last run, with two days' overlap;
 - leaves out every post and employer already read, and everyone already shown;
 - keeps the same suppression list, unless you pass a new one;
@@ -130,6 +130,22 @@ python3 pudding.py --project ~/pudding-runs/acme/2026-11-17 start https://exampl
 Read `feedback.md` first. Keep the searches that found people. Replace the ones that found none with new angles, so about a third of the plan is new each run. Lean towards people like the reviewer's yes answers. Then run the steps as usual. A follow-up starts from searches that already worked, so it needs no further search rounds, and there is less to read: stop when the stop rule in "Search and read" says, and at 480 authors in any case.
 
 Name each run folder by date inside one folder for the company, and use the latest one as `--previous`. Report who is new this run, not the running total.
+
+### What happened after contact
+
+Once the user has contacted people, they know something no grade does: who responded. `outcomes` counts that against what each run knew beforehand. It costs nothing.
+
+```sh
+python3 pudding.py --project ~/pudding-runs/acme/2026-11-17 outcomes sent.csv --with ~/pudding-runs/acme/2026-11-*
+```
+
+The file is a CSV with a header row: one row per person contacted, with their LinkedIn profile link in any column and a column called `outcome`. The user chooses the words, up to six of them, such as `accepted`, `replied` and `signed up`. Give each person the furthest thing that happened, and leave it empty for no response yet. Most outreach tools and CRMs export this. `--with` adds the other run folders those people came from, and a shell pattern covers them all.
+
+It writes `outcomes.md` to the run folder: one table each for fit, how the person was found, the age of their post, their role, company size, market, their place on the shortlist, and the search that found them. Each row shows how many were contacted and how many reached each outcome.
+
+- **It only counts.** It changes no grade and no order. What counts as a good outcome is the user's call, and a few dozen people is too few to settle it: say so when the numbers are small.
+- **Tell the user what it shows, and ask before acting on it.** If one kind of person responds far more than another, the user may want `buyer`, the searches or the markets in `plan.json` changed. That is their decision. Do not change who the plan targets, or how you grade, from this report alone.
+- **Run it in the latest run folder before the next `start`.** The next run's `feedback.md` then ends each search's line with what happened to its people, so you can keep the searches whose people responded.
 
 ## 2. Search and read
 

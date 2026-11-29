@@ -306,10 +306,16 @@ def carry_over(project, previous):
         lines += ["", "## What each search found last time", "",
                   "plan.json is last time's plan. Keep the searches that found people, and replace the ones that found none "
                   "with new angles: about a third of the plan should be new each run.", ""]
+        after = read(previous / "outcomes.json", {})  # What happened after contact, if the user recorded it with `outcomes`.
+        heard = lambda query: (tally := (after.get("searches") or {}).get(query)) and (
+            f"; of {tally['contacted']} contacted, " + (", ".join(f"{tally.get(label, 0)} {label}" for label in after["labels"]) or "no outcome yet"))
+        if after.get("searches"):
+            lines += ["Where a search's people were contacted, the line ends with what happened, as you recorded it with `outcomes`.", ""]
         for name in ("linkedin_queries", "x_queries"):
             ranked = sorted(plan.get(name, []), key=lambda query: (-found(query, {"prospect"}), -found(query, None)))
             lines += [f"- `{query}`: {found(query, None)} posts, {found(query, {'prospect'})} prospects, "
-                      f"{sum(query in posts[key].get('found_by', []) for key in shown if key in posts)} on the shortlist" for query in ranked]
+                      f"{sum(query in posts[key].get('found_by', []) for key in shown if key in posts)} on the shortlist"
+                      + (heard(query) or "") for query in ranked]
         jobs, job_grades = read(previous / "jobs.json", {}), read(previous / "job-grades.json", {})
         signal = lambda key: (job_grades.get(key) or {}).get("verdict") == "mandate" if isinstance(job_grades.get(key), dict) else False
         lines += [f"- `{query}` (job ads): {sum(query in job.get('found_by', []) for job in jobs.values())} ads, "
@@ -740,6 +746,118 @@ def searches(project):
         lines.append("")
     save(project / "searches.md", terminal_text("\n".join(lines)) + "\n")
     print(f"{kept} of {total} searches gave a prospect. Read {project / 'searches.md'}, then replace the ones that gave none.")
+
+
+# Outcomes
+
+OUTCOME_COLUMNS = {"outcome", "result", "status", "stage"}
+AGES = ("0 to 3 days", "4 to 7 days", "8 to 14 days", "15 days or more", "no date")
+LEVELS = ("executive or head", "director", "manager or lead", "everyone else")
+SIZES = ((10, "1 to 10 people"), (50, "11 to 50"), (200, "51 to 200"), (1000, "201 to 1,000"))
+
+
+def outcome_file(path):
+    """Read what happened to each person contacted: {profile: outcome}. An empty outcome means nothing happened yet."""
+    with path.open(encoding="utf-8-sig", newline="") as file:
+        rows = list(csv.reader(file))
+    head = [cell.strip().casefold() for cell in rows[0]] if rows else []
+    column = next((index for index, cell in enumerate(head) if cell in OUTCOME_COLUMNS), None)
+    if column is None:
+        raise ValueError("The file needs a header row with a column called outcome. Each row is one person you contacted: "
+                         "their LinkedIn profile link, and what happened in your own words, such as replied. "
+                         "Leave the outcome empty for no response yet.")
+    found, unread = {}, 0
+    for row in rows[1:]:
+        profile = next((link for cell in row for slug in re.findall(r"linkedin\.com/in/([\w%.-]+)", cell, re.I)
+                        if (link := t.linkedin_profile("https://www.linkedin.com/in/" + slug))), None)
+        if profile:
+            # The user's own word for what happened, made safe to sit in a table cell.
+            found[profile] = " ".join(re.sub(r"[|`\\]", " ", row[column] if column < len(row) else "").split()).casefold()[:40]
+        else:
+            unread += bool("".join(row).strip())
+    labels = list(dict.fromkeys(label for label in found.values() if label))
+    if len(labels) > 6:
+        raise ValueError(f"The file has {len(labels)} different outcomes. Use six or fewer, such as accepted, replied and signed up, "
+                         "so the report has something to count.")
+    return found, labels, unread
+
+
+def outcome_cuts(row, position):
+    """The facts Pudding holds about one shortlist row, as (heading, value) pairs to count outcomes under."""
+    try:
+        age = (date.fromisoformat(row["run_date"]) - date.fromisoformat(row["published_on"])).days
+        age = AGES[0 if age <= 3 else 1 if age <= 7 else 2 if age <= 14 else 3]
+    except ValueError:
+        age = AGES[4]
+    size = row.get("company_size")
+    cuts = [("Fit", row["fit"]), ("Found through", row["kind"] + (" on X" if row["channel"] == "x" else "")),
+            ("Age of the post or ad when the run found it", age), ("Role", LEVELS[seniority(row["role"])]),
+            ("Company size", next((label for limit, label in SIZES if size <= limit), "over 1,000") if isinstance(size, int) else "unknown"),
+            *([("Place on the shortlist", position)] if position else [])]
+    if row.get("market"):
+        cuts.append(("Market", {"target": "your target markets", "next": "your next markets", "other": "elsewhere",
+                                "unknown": "country unknown"}[row["market"]]))
+    for query in filter(None, row["found_by"].split("; ")):
+        # A follow-up names the post or employer it came from, so those are counted together.
+        cuts.append(("Search", "replies to a post you graded" if query.startswith("thread ")
+                     else "the employer follow-up" if query.startswith("employer ") else query))
+    return cuts
+
+
+def outcomes(project, path, others=()):
+    """Count what happened after contact against what each run knew about the person. It reports; it changes no ranking."""
+    found, labels, unread = outcome_file(path)
+    if not found:
+        raise ValueError("The file has no LinkedIn profile links. Each row needs the person's profile link.")
+    counts, people, skipped = {}, {}, []
+    for folder in sorted({project.resolve(), *(other.resolve() for other in others)}):  # Dated folders sort oldest first.
+        try:
+            rows = shortlist_rows(folder)[0] if (folder / "project.json").exists() else None
+        except (ValueError, KeyError, OSError):
+            rows = None
+        if rows is None:
+            skipped.append(folder.name)
+            continue
+        for place, row in enumerate(rows):
+            if row["profile_url"] in found and row["profile_url"] not in people:  # Counted once, in the run that found them first.
+                people[row["profile_url"]] = found[row["profile_url"]]
+                # A list of two or three has no halves worth comparing.
+                half = "" if len(rows) < 4 else "top half" if place < (len(rows) + 1) // 2 else "bottom half"
+                for cut in outcome_cuts(row, half):
+                    tally = counts.setdefault(cut, Counter())
+                    tally["contacted"] += 1
+                    tally[found[row["profile_url"]]] += 1
+    if not people:
+        raise ValueError("None of the people in the file are on these runs' shortlists. Add the other run folders with --with.")
+    share = lambda tally, label: f"{tally[label]} ({round(100 * tally[label] / tally['contacted'])}%)"
+    order = {"Fit": FITS, "Age of the post or ad when the run found it": AGES, "Role": LEVELS, "Place on the shortlist": ("top half", "bottom half"),
+             "Company size": (*(label for _, label in SIZES), "over 1,000", "unknown")}
+    lines = ["# What happened after contact", "",
+             f"{len(people)} people from your file are on these runs' shortlists" + (
+                 ": " + ", ".join(f"{sum(value == label for value in people.values())} {label}" for label in labels) + "." if labels else "."),
+             "Each table counts them by something the run knew before anyone was contacted, so you can see what went with a response. "
+             "Pudding only counts: it changes no ranking. A row with fewer than 20 people is too few to read much into.", ""]
+    for heading in dict.fromkeys(heading for heading, _ in counts):
+        table = [(value, tally) for (name, value), tally in counts.items() if name == heading]
+        ranked = order.get(heading)
+        table.sort(key=lambda item: (ranked.index(item[0]) if ranked and item[0] in ranked else 0, -item[1]["contacted"], item[0]))
+        lines += [f"## {heading}", "", "| | Contacted | " + " | ".join(label.capitalize() for label in labels) + " |",
+                  "|---|---|" + "---|" * len(labels)]
+        lines += [f"| {f'`{value}`' if heading == 'Search' else value} | {tally['contacted']} | "
+                  + " | ".join(share(tally, label) for label in labels) + " |" for value, tally in table]
+        lines.append("")
+    save(project / "outcomes.md", terminal_text("\n".join(lines)) + "\n")
+    # The next run's feedback.md shows these beside each search.
+    t.atomic_json(project / "outcomes.json", {"labels": labels, "searches": {
+        value: dict(tally) for (name, value), tally in counts.items() if name == "Search"}})
+    print(terminal_text(f"{len(people)} of the {len(found)} people in the file are on these runs' shortlists. Read {project / 'outcomes.md'}."))
+    if len(found) > len(people):
+        print(f"{len(found) - len(people)} were not found on a shortlist. If they came from other runs, add those folders with --with.")
+    if unread:
+        print(f"{unread} rows had no LinkedIn profile link and were not counted.")
+    if skipped:
+        print(terminal_text(f"{len(skipped)} folders could not be read as runs and were left out: " + ", ".join(skipped[:6])
+                            + (" and more." if len(skipped) > 6 else ".")))
 
 
 def show(project, keys):
@@ -2343,6 +2461,10 @@ def main(argv=None):
     cap = commands.add_parser("budget", help="raise this run's spend cap, for work email or a longer run")
     cap.add_argument("usd")
     commands.add_parser("status", help="show the funnel and spend")
+    after = commands.add_parser("outcomes", help="count what happened after contact against what each run knew; costs nothing")
+    after.add_argument("file", type=Path, help="a CSV with each person's LinkedIn profile link and an outcome column")
+    after.add_argument("--with", dest="others", type=Path, nargs="+", default=[], metavar="DIR",
+                       help="other run folders whose people are in the file")
     args = cli.parse_args(argv)
     project = args.project
     try:
@@ -2376,6 +2498,8 @@ def main(argv=None):
             searches(project)
         elif args.command == "show":
             show(project, args.id)
+        elif args.command == "outcomes":
+            outcomes(project, args.file, args.others)
         elif args.command == "shortlist":
             shortlist(project)
         elif args.command == "review":

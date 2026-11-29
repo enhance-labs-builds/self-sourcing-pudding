@@ -201,7 +201,8 @@ def ledger(project, funding=False):
             # AnyAPI can route replies and profiles to a dearer provider. Reserve the documented worst case.
             quote = t.PER_CALL[endpoint] if endpoint in {t.X_REPLIES, t.X_PROFILE} else quotes[endpoint]
             result = lookups(endpoint, params, quote, transform)
-            if result is None and t.call_key(endpoint, params) not in run["calls"]:
+            # Not an answer: the cap refused it, or it has not settled, or Treg asked to try later. The step tries again next run.
+            if result is None and run["calls"].get(t.call_key(endpoint, params), {}).get("status", "") in UNANSWERED:
                 declined[t.call_key(endpoint, params)] = threading.get_ident()
             return result
 
@@ -211,9 +212,15 @@ def ledger(project, funding=False):
         call.refused = lambda: sum(thread == threading.get_ident() for thread in list(declined.values()))
         call.done = lambda endpoint, params: run["calls"].get(t.call_key(endpoint, params), {}).get("status") == "settled"
         yield call
-        if declined:
-            print(f"{len(declined)} lookups were not made because the spend cap was reached, so this step is incomplete. "
+        if capped := [key for key in declined if key not in run["calls"]]:
+            print(f"{len(capped)} lookups were not made because the spend cap was reached, so this step is incomplete. "
                   "If the user wants the rest, raise the cap with `budget` and run the step again.")
+        waiting = t.pending_calls(run).values()
+        if replays := sum(map(t.replayable, waiting)):
+            print(f"{replays} lookups have not settled, so this step is missing their results. Each keeps its reservation. "
+                  "Run the step again within a day to pick them up; nothing is charged twice.")
+        if stuck := len(waiting) - replays:
+            print(f"{stuck} earlier lookups never settled and can't be replayed. Their reservations stay held; check Treg Activity.")
         print(f"Spent {money(t.billing(run))} of {money(state['budget_micro'])} across {len(run['calls'])} calls.")
 
 
@@ -227,7 +234,8 @@ def together(call, work, items):
         yield from pool.map(work, items)
 
 
-CAPPED = "The spend cap was reached before this could be looked up."
+CAPPED = "Not looked up yet: the spend cap was reached, or the lookup has not settled. Running this step again tries it."
+UNANSWERED = {"", "pending", "rate_limited", "refused"}  # Statuses that mean a lookup gave no answer yet, not an empty one.
 
 
 def refused(call):
@@ -257,9 +265,7 @@ def raise_cap(project, budget_usd):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 raise ValueError("A paid step is running in this folder. Let it finish, then raise the cap.") from None
-            run = read(path)
-            if t.pending_calls(run):
-                raise ValueError("A lookup is still unsettled. Rerun the step that was interrupted, then raise the cap.")
+            run = read(path)  # An unsettled lookup keeps its reservation, so raising the cap around it is safe.
             run["plan"]["budget_micro"] = new
             t.atomic_json(path, run)
     state["budget_micro"] = new
@@ -1308,15 +1314,16 @@ def jobs_search(project, call, per_query, lookback):
 
         def read_ad(url):
             try:
-                company, title, posted, html = job_board.read_posting(url)
+                company, title, posted, html, site = job_board.read_posting(url)
                 company = re.sub(r"^(?:[A-Z]{2})?\d{2,6}\s+", "", company).strip()  # Workday prefixes an entity code.
-                return company, title, posted, "\n".join(job_board.PostingHTML(unescape(html)).text_lines())  # Greenhouse escapes its HTML.
+                text = "\n".join(job_board.PostingHTML(unescape(html)).text_lines())  # Greenhouse escapes its HTML.
+                return (company, title, posted, text), {"website": site} if site else {}
             except Exception:  # A closed or unreadable ad is common and costs nothing.
                 return None
 
         for url, ad in zip(urls, together(call, read_ad, urls)):
             if ad and kept < per_query:
-                kept += keep(url, *ad, query)
+                kept += keep(url, *ad[0], query, **ad[1])
         print(terminal_text(f"jobs boards   {len(hits):3d} results, {kept:2d} ads kept | {query}"), flush=True)
     t.atomic_json(project / "jobs.json", jobs)
     linkedin = sum("linkedin.com/jobs/" in job["url"] for job in jobs.values())
@@ -1526,6 +1533,30 @@ def owner_candidates(call, job, titles, why):
     return sorted(ranked, key=ranked.get)
 
 
+def site_key(url):
+    """The part of a web address that names the organisation: "https://www.fig.co.uk/jobs" is "fig.co.uk"."""
+    labels = (urlsplit(url or "").hostname or "").removeprefix("www.").split(".")
+    keep = 3 if len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in {"co", "com", "org", "net", "ac", "gov"} else 2
+    return ".".join(labels[-keep:]) if len(labels) >= 2 else ""
+
+
+def employer_check(call, job, person):
+    """How a candidate's employer was tied to the ad's: by LinkedIn page, by website, by name alone, or "namesake"."""
+    page = person.get("company_url")
+    slugs = {(url or "").rstrip("/").rsplit("/", 1)[-1].casefold() for url in (page, job.get("company_url"))}
+    if job.get("company_url") and page and not any(slug.isdigit() for slug in slugs):  # A numeric page id can't be compared to a name.
+        return "page" if len(slugs) == 1 else "namesake"
+    if job.get("website") and page:  # The board names the employer's website; LinkedIn names the candidate's.
+        site = (employer(call, person) or {}).get("url")
+        if site and site_key(site) == site_key(job["website"]):
+            return "website"
+        # Some LinkedIn pages give a redirect or link page as their website. A page named exactly as the board's
+        # website ("databento" for databento.com) is then the likelier tie, so the name decides and the row says so.
+        if site and page.rstrip("/").rsplit("/", 1)[-1].casefold() != site_key(job["website"]).split(".")[0]:
+            return "namesake"
+    return "name"
+
+
 def job_contacts(project, call, per_job, limit=4):
     jobs, grades = check_job_grades(project)
     people = read(project / "people.json", {})
@@ -1558,10 +1589,10 @@ def job_contacts(project, call, per_job, limit=4):
         found = known or [(profile, None) for profile in owner_candidates(call, job, titles, grade["why"])]
         fresh = [(profile, person) for profile, person in found if profile not in seen_before]
         repeat = len(found) > len(fresh) and not fresh
-        best, page, tried, colleagues = None, job.get("company_url"), [], 0
+        best, page, tried, colleagues, namesakes, tie = None, job.get("company_url"), [], 0, 0, {}
 
         def check(profile, person=None):
-            nonlocal best, page, colleagues
+            nonlocal best, page, colleagues, namesakes
             tried.append(profile)
             person = person or current_role(call(t.PROFILE, {"url": profile}, slim_profile), profile)
             for other in (person or {}).get("other_roles", []):  # Someone with two jobs may list this employer second.
@@ -1570,6 +1601,10 @@ def job_contacts(project, call, per_job, limit=4):
                     person = {**person, "role": role, "company": company, "company_url": job.get("company_url"),
                               "other_roles": [f"{person['role']}, {person['company']}"]}
             if not person or not at_employer(person["company"], job):
+                return
+            tie[profile] = employer_check(call, job, person)
+            if tie[profile] == "namesake":
+                namesakes += 1  # Another company with this name. Like a search hit elsewhere, it does not use up the ad's chances.
                 return
             colleagues += 1
             page = page or person.get("company_url")  # A colleague's profile carries the employer's LinkedIn page.
@@ -1594,9 +1629,13 @@ def job_contacts(project, call, per_job, limit=4):
             on_ad = any(person["profile"] == best[0] for person in job.get("hiring_team") or [])
             entry.update(verified=best[1], profile_url=best[0], hold=None, employer=job.get("employer") or employer(call, best[1]),
                          identity_basis=best[2] + ("; more junior than the titles named" if best[3][1] > level else "")
-                         + ("; named on the ad as the hiring contact" if on_ad else ""))
+                         + ("; named on the ad as the hiring contact" if on_ad else "")
+                         + ("; employer matched by name only" if tie.get(best[0]) == "name" and not on_ad else ""))
         elif repeat:
             entry["hold"] = "The owner of this work was already shown in an earlier run."
+        elif namesakes and namesakes == len(tried):
+            entry["hold"] = (f"No current owner was found: {namesakes} candidates work at another company called "
+                             f"{brand(job['company'])}, with a different LinkedIn page or website.")
         elif tried:
             entry["hold"] = f"No current owner was found: {len(tried)} candidates checked, none holds the role at this employer."
         if not best and refused(call) > before:
@@ -1648,10 +1687,12 @@ def mailbox_verified(data, address):
 def work_email(call, profile, person):
     """Find an address at the current employer's domain, then confirm the mailbox with a second provider."""
     capped = lambda endpoint, params: getattr(call, "declined", lambda *_: False)(endpoint, params)
-    cap = {"status": "not looked up: the spend cap was reached. Raise it with `budget` and run enrich again"}
+    cap = {"status": "not looked up yet: the spend cap was reached or the lookup has not settled. Run enrich again"}
     company_url = person.get("company_url")
     if not company_url:
         role = current_role(call(t.PROFILE, {"url": profile}, slim_profile), profile) or {}
+        if not role and capped(t.PROFILE, {"url": profile}):
+            return cap
         company_url = role.get("company_url") if same_employer(role.get("company") or "", person["company"]) else None
     if not company_url or compact(person["company"]) in GENERIC_EMPLOYER:
         return {"status": "employer has no LinkedIn page to confirm a domain"}
@@ -1922,7 +1963,10 @@ def accounts(project, call, funding=False):
         record = dict(facts.get(slug) or {})
         # Job ads carry a thinner record, and older runs kept less. A missing country is bought only when it changes the order.
         if "type" not in record or plan["markets"] and "country" not in record:
-            record = call(t.COMPANY, {"url": url}, lambda data: employer_record(data, url)) or record
+            found = call(t.COMPANY, {"url": url}, lambda data: employer_record(data, url))
+            if found is None and getattr(call, "declined", lambda *_: False)(t.COMPANY, {"url": url}):
+                return record  # No answer yet: nothing is saved as known, so the next run asks again.
+            record = found or record
             record.setdefault("type", "")  # A saved answer from an older version lacks these: asked once, not every run.
             record.setdefault("country", "")
         if funding and "funding" not in record:

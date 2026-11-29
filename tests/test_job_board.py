@@ -63,14 +63,28 @@ class ReadPostingTest(unittest.TestCase):
 
     def test_greenhouse_is_read_from_its_api(self):
         body = json.dumps({"company_name": "Fig", "title": "RevOps", "first_published": "2026-11-01", "content": "<p>Own it</p>"})
-        got, asked = self.reading("https://job-boards.greenhouse.io/fig/jobs/1", body)
-        self.assertEqual(got, ("Fig", "RevOps", "2026-11-01", "<p>Own it</p>"))
-        self.assertEqual(asked, ["https://boards-api.greenhouse.io/v1/boards/fig/jobs/1"])
+        page = '<div class="image-container"><a href="https://www.fig.bio" target="_blank" class="logo">'
+        got, asked = self.reading("https://job-boards.greenhouse.io/fig/jobs/1", body, page)
+        self.assertEqual(got, ("Fig", "RevOps", "2026-11-01", "<p>Own it</p>", "https://fig.bio"))
+        self.assertEqual(asked, ["https://boards-api.greenhouse.io/v1/boards/fig/jobs/1", "https://job-boards.greenhouse.io/fig/jobs/1"])
+        # The ad's page is only for the website: when it can't be read, the ad still is.
+        got, _ = self.reading("https://job-boards.greenhouse.io/fig/jobs/1", body)
+        self.assertEqual(got[4], None)
+
+    def test_the_board_names_the_employers_own_website(self):
+        ashby = '"organization":{"organizationId":"x","name":"Vega","publicWebsite":"https://www.vega-alts.com/","customJobsPage'
+        lever = '<div class="main-footer-text"><p><a href="https://www.thimble.com/">Thimble Home Page</a>'
+        self.assertEqual(job_board.employer_site("jobs.ashbyhq.com", ashby), "https://vega-alts.com")
+        self.assertEqual(job_board.employer_site("jobs.lever.co", lever), "https://thimble.com")
+        # A link back to a board is not the employer's website, and a board with no website says nothing.
+        board = '<div class="image-container"><a href="https://boards.greenhouse.io/fig" class="logo">'
+        self.assertIsNone(job_board.employer_site("job-boards.greenhouse.io", board))
+        self.assertIsNone(job_board.employer_site("jobs.smartrecruiters.com", lever))
 
     def test_structured_boards_are_read_from_the_page(self):
         page = self.ld(title="RevOps", datePosted="2026-11-01", description="Own it", hiringOrganization={"name": "Fig"})
         got, _ = self.reading("https://jobs.lever.co/fig/x", page)
-        self.assertEqual(got, ("Fig", "RevOps", "2026-11-01", "Own it"))
+        self.assertEqual(got, ("Fig", "RevOps", "2026-11-01", "Own it", None))
 
     def test_an_expired_or_missing_posting_is_refused(self):
         expired = self.ld(title="R", validThrough="2020-01-01", description="d", hiringOrganization={"name": "Fig"})
@@ -83,14 +97,14 @@ class ReadPostingTest(unittest.TestCase):
         body = json.dumps({"company": {"name": "Fig"}, "name": "RevOps", "releasedDate": "2026-11-01",
                            "jobAd": {"sections": {"a": {"text": "One"}, "b": {}, "c": {"text": "Two"}}}})
         got, asked = self.reading("https://jobs.smartrecruiters.com/Fig/743999", body)
-        self.assertEqual(got, ("Fig", "RevOps", "2026-11-01", "<div>One</div><div>Two</div>"))
+        self.assertEqual(got, ("Fig", "RevOps", "2026-11-01", "<div>One</div><div>Two</div>", None))
         self.assertEqual(asked, ["https://api.smartrecruiters.com/v1/companies/Fig/postings/743999"])
 
     def test_workday_is_read_from_its_api_and_closed_ads_refused(self):
         url = "https://fig.wd5.myworkdayjobs.com/en-US/careers/job/Remote/RevOps_R-1"
         row = {"hiringOrganization": {"name": "Fig"}, "jobPostingInfo": {"title": "RevOps", "startDate": "2026-11-01", "jobDescription": "Own it"}}
         got, asked = self.reading(url, json.dumps(row))
-        self.assertEqual(got, ("Fig", "RevOps", "2026-11-01", "Own it"))
+        self.assertEqual(got, ("Fig", "RevOps", "2026-11-01", "Own it", None))
         self.assertEqual(asked, ["https://fig.wd5.myworkdayjobs.com/wday/cxs/fig/careers/job/Remote/RevOps_R-1"])
         row["jobPostingInfo"]["canApply"] = False
         with self.assertRaisesRegex(ValueError, "closed"):

@@ -37,19 +37,28 @@ EMAIL_ENDPOINTS = (COMPANY, WORK_EMAIL, VERIFY_EMAIL)
 METHODS = {LINKEDIN: "GET", X: "POST", PROFILE: "GET", COMPANY: "GET", WORK_EMAIL: "POST", VERIFY_EMAIL: "GET",
            LINKEDIN_COMMENTS: "GET", X_REPLIES: "POST", X_QUOTES: "GET", X_PROFILE: "POST", SEMANTIC_PEOPLE: "POST",
            BUYER_WEB: "POST", JOB_SEARCH: "GET", JOB: "GET", PEOPLE: "GET", FUNDING: "GET"}
-# The most a single call may cost, in millionths of a US dollar.
-PER_CALL = {LINKEDIN: 20_000, X: 3_000, PROFILE: 15_000, COMPANY: 5_000, WORK_EMAIL: 11_000, VERIFY_EMAIL: 13_000,
+# The most a single call may cost, in millionths of a US dollar. Treg refuses a call priced above its reservation, so
+# each one leaves room over the catalog price: the work email lookup is listed at US$0.011 and has charged US$0.012.
+PER_CALL = {LINKEDIN: 20_000, X: 3_000, PROFILE: 15_000, COMPANY: 5_000, WORK_EMAIL: 15_000, VERIFY_EMAIL: 15_000,
             LINKEDIN_COMMENTS: 5_000, X_REPLIES: 14_000, X_QUOTES: 50_000, X_PROFILE: 2_000, SEMANTIC_PEOPLE: 7_000,
             BUYER_WEB: 1_000, JOB_SEARCH: 2_000, JOB: 2_000, PEOPLE: 5_000, FUNDING: 10_000}
 X_QUOTE_PAGE = 10
+# What a lookup has really charged where that is above its catalog price. A reservation smaller than this is refused.
+CHARGED = {WORK_EMAIL: 12_000}
 
 
 # Treg retains a caller's idempotency key for 24 hours. Leave a margin for clock skew.
 SAFE_REPLAY_SECONDS = 23 * 60 * 60
+# Treg waits up to 60 seconds on a slow provider before it answers, so give it longer than that.
+TIMEOUT_SECONDS = 90
 
 
 class PendingCall(ValueError):
     """The run must stop spending until an outstanding call can be accounted for."""
+
+
+class NoAnswer(ValueError):
+    """Treg did not answer in time. The call may still finish, so it stays reserved and is replayed on the next run."""
 
 
 def micro_dollars(value):
@@ -87,14 +96,20 @@ class Treg:
             url += "?" + urlencode(params)
         request = Request(url, headers=request_headers, method=method, data=data)
         try:
-            response = self.opener.open(request, timeout=35)
+            response = self.opener.open(request, timeout=TIMEOUT_SECONDS)
         except HTTPError as error:
             response = error
+        except TimeoutError as error:
+            raise NoAnswer("Treg did not answer in time.") from error
         except (OSError, HTTPException) as error:
+            if isinstance(getattr(error, "reason", None), TimeoutError):
+                raise NoAnswer("Treg did not answer in time.") from error
             raise ValueError("Could not reach treg.to. Check the connection before continuing.") from error
         with response:
             try:
                 raw = response.read(8 * 1024 * 1024 + 1)
+            except TimeoutError as error:
+                raise NoAnswer("Treg stopped answering partway through the response.") from error
             except (OSError, HTTPException) as error:
                 raise ValueError("The connection to Treg dropped while receiving the response.") from error
             try:
@@ -205,7 +220,8 @@ def journal(out, plan, org, resume, *, caller=None):
             state = json.loads(path.read_text(encoding="utf-8"))
             if state["plan"] != plan or state["org"] != org:
                 raise ValueError("Resume needs the original brief, options and Treg team.")
-            if pending_calls(state) and state.get("caller") != caller:
+            # Another token's replay would be a new request, charged again. A call that can never be replayed is no risk.
+            if any(map(replayable, pending_calls(state).values())) and state.get("caller") != caller:
                 raise PendingCall("Resume needs the original TREG_TOKEN while a charge is pending. Check Treg Activity if the token is unavailable.")
         else:
             state = {"plan": plan, "org": org, "id": uuid4().hex, "calls": {}}
@@ -233,11 +249,18 @@ def pending_calls(state):
     return {key: call for key, call in state["calls"].items() if call["status"] == "pending"}
 
 
+def replayable(call):
+    """Can this unsettled call still be sent again under its own key, and be answered rather than charged twice?"""
+    started_at = call.get("started_at")
+    return bool(not call.get("retry_blocked") and call.get("idempotency_key") and started_at is not None
+                and 0 <= time() - started_at < SAFE_REPLAY_SECONDS)
+
+
 def call_key(endpoint, params):
     return hashlib.sha256(json.dumps([endpoint, params], sort_keys=True).encode()).hexdigest()
 
 
-def prepare_call(path, state, endpoint, params, quote, *, reserve=0, in_flight=()):
+def prepare_call(path, state, endpoint, params, quote, *, reserve=0):
     key = call_key(endpoint, params)
     calls = state["calls"]
     call = calls.get(key)
@@ -252,19 +275,18 @@ def prepare_call(path, state, endpoint, params, quote, *, reserve=0, in_flight=(
         held = sum(other["reserved_micro"] for other in pending_calls(state).values())  # Lookups already on their way.
         remaining = state["plan"]["budget_micro"] - billing(state) - reserve - held
         ceiling = min(PER_CALL[endpoint], remaining)
-        if quote is None or ceiling < quote:
+        if quote is None or ceiling < max(quote, CHARGED.get(endpoint, 0)):
             if quote is not None:
                 print(f"Skipped {endpoint}: the remaining budget is below its required reservation.")
             return None
-    if set(pending_calls(state)) - {key} - set(in_flight):
-        raise PendingCall("A different request is still pending. No new paid requests were sent. Check Treg Activity.")
+    # Other unsettled calls do not stop this one: each keeps its reservation in `held`, so the cap still holds.
     recovering = call is not None
     if recovering:
-        started_at = call.get("started_at")
-        if (call.get("retry_blocked") or not call.get("idempotency_key") or started_at is None
-                or not 0 <= time() - started_at < SAFE_REPLAY_SECONDS):
+        if not replayable(call):
             reference = f" (call {call['call_id']})" if call.get("call_id") else ""
-            raise PendingCall(f"Treg cannot safely replay {endpoint}{reference}. Check Treg Activity; the reservation is still held.")
+            print(f"Skipped {endpoint}{reference}: an earlier attempt never settled and Treg cannot safely replay it. "
+                  "Its reservation stays held; check Treg Activity.")
+            return None
     else:
         call = {"endpoint": endpoint, "params": params, "status": "pending", "reserved_micro": ceiling,
                 "started_at": time(), "idempotency_key": f"pudding-{state['id']}-{key[:24]}" + (f"-r{retries}" if retries else "")}
@@ -281,12 +303,21 @@ def send_call(client, call):
             "X-Treg-Route-Max-Cost": dollars(call["reserved_micro"]),
             "Cache-Control": "no-cache",
         })
+    except NoAnswer:
+        return None  # One slow lookup must not stop the others. It stays reserved and the next run replays it.
     except ValueError as error:
         raise PendingCall(f"{error} The run is saved. Resume this same run when the connection is back.") from error
 
 
+def unsettled(endpoint, why):
+    print(f"{endpoint} {why} It stays reserved, and running this step again picks it up.")
+
+
 def settle_call(path, state, call, recovering, response, transform):
     endpoint = call["endpoint"]
+    if response is None:
+        unsettled(endpoint, f"did not answer within {TIMEOUT_SECONDS} seconds.")
+        return None
     status, headers, data = response
     cost = headers.get("x-treg-cost-micro", "")
     replayed = headers.get("x-treg-idempotent-replay", "").lower() == "true"
@@ -302,9 +333,11 @@ def settle_call(path, state, call, recovering, response, transform):
         call["retry_blocked"] = True
     atomic_json(path, state)
     if status == 409:
-        raise PendingCall(f"Treg is still processing {endpoint}. Wait briefly, then resume this same run.")
+        unsettled(endpoint, "is still being processed by Treg.")
+        return None
     if status in {202, 410}:
-        raise PendingCall(f"Treg did not return a replayable result for {endpoint}. Check Treg Activity; the reservation is still held.")
+        print(f"Treg did not return a replayable result for {endpoint}. Its reservation stays held; check Treg Activity.")
+        return None
     if replayed:
         cost = headers.get("x-treg-original-cost-micro", "") if cost == "0" else ""
     elif recovering and status != 200:
@@ -355,7 +388,7 @@ class Lookups:
     """One run's paid lookups, safe to make from several threads at once.
 
     Each lookup reserves its worst-case cost under a lock before it is sent, so lookups in flight together can never
-    add up to more than the cap. A pending call this process did not start still stops everything.
+    add up to more than the cap. A lookup that never settled keeps its reservation until a later run replays it.
     """
 
     def __init__(self, client, path, state):
@@ -368,7 +401,7 @@ class Lookups:
             with self.turn:
                 while key in self.in_flight:  # The same lookup is already on its way: wait and share its answer.
                     self.turn.wait()
-                prepared = prepare_call(self.path, self.state, endpoint, params, quote, in_flight=self.in_flight)
+                prepared = prepare_call(self.path, self.state, endpoint, params, quote)
                 if prepared is None:
                     return self.state["calls"].get(key, {}).get("result")
                 self.in_flight.add(key)

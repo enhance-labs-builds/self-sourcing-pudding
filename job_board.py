@@ -1,6 +1,7 @@
 """Read employer job ads from the major job boards."""
 
 from datetime import date
+from html import unescape
 from html.parser import HTMLParser
 import json
 import re
@@ -92,34 +93,61 @@ def fetch(url):
     return raw.decode("utf-8")
 
 
+# Where each board's page names the employer's own website. It is what tells two companies with one name apart.
+EMPLOYER_SITE = {
+    "jobs.ashbyhq.com": re.compile(r'"organization":\{[^{}]*?"publicWebsite":"(https?://[^"\\]+)"'),
+    "job-boards.greenhouse.io": re.compile(r'class="image-container"><a href="(https?://[^"]+)"'),
+    "jobs.lever.co": re.compile(r'class="main-footer-text"><p><a href="(https?://[^"]+)"'),
+}
+EMPLOYER_SITE["jobs.eu.lever.co"] = EMPLOYER_SITE["jobs.lever.co"]
+BOARD_DOMAINS = ("greenhouse.io", "greenhouse.com", "ashbyhq.com", "lever.co", "myworkdayjobs.com", "smartrecruiters.com",
+                 "workable.com")
+
+
+def employer_site(host, html):
+    """The employer's website as the board shows it, or None. A link back to the board itself is not one."""
+    match = EMPLOYER_SITE.get(host) and EMPLOYER_SITE[host].search(html or "")
+    site = urlsplit(unescape(match[1])).hostname if match else None
+    if not site or any(site == domain or site.endswith("." + domain) for domain in BOARD_DOMAINS):
+        return None
+    return "https://" + site.removeprefix("www.")
+
+
 def read_posting(url):
+    """Read one ad: (company, title, posted, html, the employer's website or None)."""
     parts = urlsplit(url)
     path = parts.path.strip("/")
     if parts.hostname == "job-boards.greenhouse.io":
         row = json.loads(fetch(f"https://boards-api.greenhouse.io/v1/boards/{path}"))
-        return row["company_name"], row["title"], row.get("first_published"), row["content"]
+        try:  # Only the ad's own page links the employer's website. Without it the ad is still worth reading.
+            site = employer_site(parts.hostname, fetch(url))
+        except Exception:
+            site = None
+        return row["company_name"], row["title"], row.get("first_published"), row["content"], site
     if parts.hostname in STRUCTURED_BOARDS:
-        for script in PostingHTML(fetch(url)).scripts:
+        page = fetch(url)
+        for script in PostingHTML(page).scripts:
             row = json.loads(script)
             if isinstance(row, dict) and row.get("@type") == "JobPosting":
                 until = row.get("validThrough")
                 if until and date.fromisoformat(until[:10]) < date.today():
                     raise ValueError("The posting is closed.")
-                return row["hiringOrganization"]["name"], row["title"], row.get("datePosted"), row["description"]
+                return (row["hiringOrganization"]["name"], row["title"], row.get("datePosted"), row["description"],
+                        employer_site(parts.hostname, page))
         raise ValueError("The posting is unavailable.")
     if parts.hostname == "jobs.smartrecruiters.com":
         company, job = path.split("/")
         row = json.loads(fetch(f"https://api.smartrecruiters.com/v1/companies/{company}/postings/{job}"))
         sections = row["jobAd"]["sections"]
         html = "".join(f"<div>{section['text']}</div>" for section in sections.values() if section.get("text"))
-        return row["company"]["name"], row["name"], row.get("releasedDate"), html
+        return row["company"]["name"], row["name"], row.get("releasedDate"), html, None
     board, job = path.split("/job/", 1)
     tenant = parts.hostname.split(".")[0]
     row = json.loads(fetch(f"https://{parts.hostname}/wday/cxs/{tenant}/{board.split('/')[-1]}/job/{job}"))
     info = row["jobPostingInfo"]
     if info.get("posted") is False or info.get("canApply") is False:
         raise ValueError("The posting is closed.")
-    return row["hiringOrganization"]["name"], info["title"], info.get("startDate"), info["jobDescription"]
+    return row["hiringOrganization"]["name"], info["title"], info.get("startDate"), info["jobDescription"], None
 
 
 def company_key(value):

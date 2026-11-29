@@ -49,6 +49,18 @@ class LedgerTest(Ledgered, unittest.TestCase):
         for name in ("treg-run.json", ".lock", ".gitignore"):
             self.assertEqual(oct((self.out / name).stat().st_mode & 0o777), "0o600")
 
+    def test_a_lookup_reserves_room_above_its_catalog_price(self):
+        # The work email lookup is listed at US$0.011 and has charged US$0.012. Treg refuses a charge above the reservation.
+        client = FakeClient(reply(cost="12000"))
+        with self.ledger() as (path, state):
+            self.assertEqual(t.bounded_call(client, path, state, t.WORK_EMAIL, {"profileUrl": "p"}, 11_000, lambda data: "found"), "found")
+        self.assertEqual(client.sent[0][3]["X-Treg-Route-Max-Cost"], "0.015000")
+        # Near the cap, a reservation below what it really charges is never sent: Treg would refuse it.
+        client = FakeClient()
+        with self.ledger(budget=11_500) as (path, state):
+            self.assertIsNone(t.bounded_call(client, path, state, t.WORK_EMAIL, {"profileUrl": "p"}, 11_000, lambda data: "found"))
+        self.assertEqual(client.sent, [])
+
     def test_lookups_sent_together_share_the_cap_and_each_is_sent_once(self):
         import threading, time
         from concurrent.futures import ThreadPoolExecutor
@@ -93,11 +105,14 @@ class LedgerTest(Ledgered, unittest.TestCase):
             self.assertEqual((t.billing(state), state["calls"][t.call_key(t.PROFILE, {"url": "p"})]["status"]), (0, "refused"))
             self.assertEqual(t.bounded_call(client, path, state, t.PROFILE, {"url": "p"}, 4000, lambda data: "found"), "found")
             self.assertEqual(t.billing(state), 3000)
-        # A charge this process did not start still stops everything.
-        with self.ledger(budget=100_000) as (path, state):
+        # A lookup that never settled keeps its reservation, and the others go on around it.
+        client = FakeClient(reply(cost="3000"))
+        with self.ledger(budget=20_000) as (path, state):
             state["calls"]["stray"] = {"endpoint": t.PROFILE, "params": {}, "status": "pending", "reserved_micro": 15_000}
-            with self.assertRaises(t.PendingCall):
-                t.Lookups(client, path, state)(t.PROFILE, {"url": "p1"}, 4000, lambda data: "found")
+            lookups = t.Lookups(client, path, state)
+            self.assertEqual(lookups(t.PROFILE, {"url": "p1"}, 4000, lambda data: "found"), "found")
+            self.assertIsNone(lookups(t.PROFILE, {"url": "p2"}, 4000, lambda data: "found"))  # 15,000 held, 3,000 spent.
+            self.assertEqual((len(client.sent), list(t.pending_calls(state))), (1, ["stray"]))
 
     def test_a_call_that_does_not_fit_the_cap_is_never_sent(self):
         client = FakeClient()
@@ -112,19 +127,39 @@ class LedgerTest(Ledgered, unittest.TestCase):
                 t.bounded_call(client, path, state, t.LINKEDIN, {"search": "x"}, 4000, t.linkedin_posts)
             self.assertEqual(len(t.pending_calls(state)), 1)
 
-    def test_an_interrupted_call_blocks_new_spend_and_replays_with_the_same_key(self):
-        client = FakeClient(reply(status=409, cost=""))
-        with self.ledger() as (path, state):
-            with self.assertRaises(t.PendingCall):
-                t.bounded_call(client, path, state, t.LINKEDIN, {"search": "x"}, 4000, t.linkedin_posts)
-            with self.assertRaisesRegex(t.PendingCall, "different request is still pending"):
-                t.bounded_call(client, path, state, t.X, {"query": "y"}, 750, t.x_posts)
+    def test_an_interrupted_call_holds_its_reservation_and_replays_with_the_same_key(self):
+        client = FakeClient(reply(status=409, cost=""), reply(cost="3000"))
+        with self.ledger(budget=24_000) as (path, state):
+            self.assertIsNone(t.bounded_call(client, path, state, t.LINKEDIN, {"search": "x"}, 4000, t.linkedin_posts))
+            # Other lookups go on, and the unsettled search's 20,000 still counts against the cap.
+            self.assertEqual(t.bounded_call(client, path, state, t.PROFILE, {"url": "p"}, 4000, lambda data: "found"), "found")
+            self.assertIsNone(t.bounded_call(client, path, state, t.PROFILE, {"url": "q"}, 4000, lambda data: "found"))
+            self.assertEqual(len(t.pending_calls(state)), 1)
         replay = reply(cost="0", **{"x-treg-idempotent-replay": "true", "x-treg-original-cost-micro": "2000"})
         client.responses.append(replay)
+        with self.ledger(budget=24_000, resume=True) as (path, state):
+            self.assertEqual(t.bounded_call(client, path, state, t.LINKEDIN, {"search": "x"}, 4000, t.linkedin_posts), [])
+            self.assertEqual((t.billing(state), t.pending_calls(state)), (5000, {}))
+        self.assertEqual(client.sent[0][3]["Idempotency-Key"], client.sent[2][3]["Idempotency-Key"])
+
+    def test_a_lookup_that_times_out_stays_reserved_and_the_next_run_replays_it(self):
+        class Slow(FakeClient):
+            def request(self, path, method, params, headers):
+                self.sent.append((path, method, params, headers))
+                if (response := self.responses.pop(0)) is None:
+                    raise t.NoAnswer("Treg did not answer in time.")
+                return response
+
+        replay = reply(cost="0", **{"x-treg-idempotent-replay": "true", "x-treg-original-cost-micro": "2000"})
+        client = Slow(None, reply(cost="3000"), replay)
+        with self.ledger() as (path, state):
+            self.assertIsNone(t.bounded_call(client, path, state, t.LINKEDIN, {"search": "x"}, 4000, t.linkedin_posts))
+            self.assertEqual(t.bounded_call(client, path, state, t.PROFILE, {"url": "p"}, 4000, lambda data: "found"), "found")
+            self.assertEqual(len(t.pending_calls(state)), 1)
         with self.ledger(resume=True) as (path, state):
             self.assertEqual(t.bounded_call(client, path, state, t.LINKEDIN, {"search": "x"}, 4000, t.linkedin_posts), [])
-            self.assertEqual((t.billing(state), t.pending_calls(state)), (2000, {}))
-        self.assertEqual(client.sent[0][3]["Idempotency-Key"], client.sent[1][3]["Idempotency-Key"])
+            self.assertEqual((t.billing(state), t.pending_calls(state)), (5000, {}))
+        self.assertEqual(client.sent[0][3]["Idempotency-Key"], client.sent[2][3]["Idempotency-Key"])
 
     def test_a_rate_limited_lookup_is_free_and_tried_again_under_a_new_key(self):
         limited = (429, {"x-treg-error": "1", "x-treg-call-id": "call_1"}, {"detail": "slow down"})
@@ -162,20 +197,18 @@ class SettlementTest(Ledgered, unittest.TestCase):
     def test_an_unreplayable_call_holds_its_reservation(self):
         client = FakeClient(reply(status=202, cost=""))
         with self.ledger() as (path, state):
-            with self.assertRaisesRegex(t.PendingCall, "replayable"):
-                self.attempt(client, state, path)
-            with self.assertRaisesRegex(t.PendingCall, "cannot safely replay"):
-                self.attempt(client, state, path)
+            self.assertIsNone(self.attempt(client, state, path))
+            self.assertIsNone(self.attempt(client, state, path))  # Never sent again.
+            self.assertEqual(len(t.pending_calls(state)), 1)
         self.assertEqual(len(client.sent), 1)
 
     def test_a_pending_call_past_the_replay_window_is_not_resent(self):
         client = FakeClient(reply(status=409, cost=""))
         with self.ledger() as (path, state):
-            with self.assertRaises(t.PendingCall):
-                self.attempt(client, state, path)
+            self.assertIsNone(self.attempt(client, state, path))
             next(iter(t.pending_calls(state).values()))["started_at"] -= t.SAFE_REPLAY_SECONDS + 1
-            with self.assertRaisesRegex(t.PendingCall, "cannot safely replay"):
-                self.attempt(client, state, path)
+            self.assertIsNone(self.attempt(client, state, path))
+            self.assertEqual(len(t.pending_calls(state)), 1)
         self.assertEqual(len(client.sent), 1)
 
     def test_a_lost_connection_keeps_the_reservation(self):
@@ -203,8 +236,7 @@ class SettlementTest(Ledgered, unittest.TestCase):
     def test_a_refused_replay_does_not_settle_the_first_request(self):
         client = FakeClient(reply(status=409, cost=""), reply(status=401, cost="", **{"x-treg-error": "1"}))
         with self.ledger() as (path, state):
-            with self.assertRaises(t.PendingCall):
-                self.attempt(client, state, path)
+            self.assertIsNone(self.attempt(client, state, path))
             with self.assertRaises(t.PendingCall):
                 self.attempt(client, state, path)
             self.assertEqual(len(t.pending_calls(state)), 1)
@@ -223,11 +255,16 @@ class SettlementTest(Ledgered, unittest.TestCase):
 
     def test_a_pending_charge_needs_the_token_that_made_it(self):
         with self.ledger() as (path, state):
-            with self.assertRaises(t.PendingCall):
-                self.attempt(FakeClient(reply(status=409, cost="")), state, path)
+            self.attempt(FakeClient(reply(status=409, cost="")), state, path)
         with self.assertRaisesRegex(t.PendingCall, "original TREG_TOKEN"):
             with t.journal(self.out, {"budget_micro": 100_000}, "org", True, caller="someone else"):
                 pass
+        # Once the call can never be replayed, another token can carry on: nothing it sends repeats that call.
+        state = json.loads((self.out / "treg-run.json").read_text())
+        next(iter(t.pending_calls(state).values()))["started_at"] -= t.SAFE_REPLAY_SECONDS + 1
+        (self.out / "treg-run.json").write_text(json.dumps(state))
+        with t.journal(self.out, {"budget_micro": 100_000}, "org", True, caller="someone else") as (_, state):
+            self.assertEqual(len(t.pending_calls(state)), 1)
 
 
 class Answer(io.BytesIO):
@@ -278,6 +315,15 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.client().request("/x"), (200, {"x-treg-cost-micro": "10"}, {}))
         error = HTTPError("https://treg.to/x", 403, "no", Message(), io.BytesIO(b'{"detail": "no"}'))
         self.assertEqual(self.client(error).request("/x")[0::2], (403, {"detail": "no"}))
+
+    def test_a_timeout_is_told_apart_from_a_lost_connection(self):
+        from urllib.error import URLError
+        for slow in (TimeoutError("timed out"), URLError(TimeoutError("timed out"))):
+            with self.assertRaises(t.NoAnswer):
+                self.client(slow).request("/x")
+        with self.assertRaises(ValueError) as caught:
+            self.client(URLError(OSError("down"))).request("/x")
+        self.assertNotIsInstance(caught.exception, t.NoAnswer)
 
     def test_a_network_failure_never_shows_the_token(self):
         with self.assertRaises(ValueError) as caught:

@@ -453,7 +453,8 @@ class AgentRunTest(unittest.TestCase):
 
         pudding.job_contacts(self.project, no_calls, 2)
         people = json.loads((self.project / "people.json").read_text())
-        self.assertEqual((people["J001"]["profile_url"], people["J001"]["identity_basis"]), (POST["profile"], "named owner title"))
+        self.assertEqual((people["J001"]["profile_url"], people["J001"]["identity_basis"]),
+                         (POST["profile"], "named owner title; employer matched by name only"))
         self.assertEqual(pudding.owner_match("Director, League Management", ["Head of Revenue Operations"]), None)
         self.assertEqual(pudding.owner_match("Head of People Operations", ["VP Operations", "Head of Support"]), None)
         self.assertEqual(pudding.owner_match("VP of Sales", ["Head of Sales"]), "named owner title")
@@ -529,7 +530,7 @@ class AgentRunTest(unittest.TestCase):
         people = json.loads((self.project / "people.json").read_text())
         self.assertEqual(looked_up, ["https://www.linkedin.com/in/head"])  # Stops at a senior named owner.
         self.assertEqual((people["J001"]["profile_url"], people["J001"]["identity_basis"]),
-                         ("https://www.linkedin.com/in/head", "named owner title"))
+                         ("https://www.linkedin.com/in/head", "named owner title; employer matched by name only"))
         self.assertEqual([pudding.seniority(r) for r in ("VP, Sales", "Senior Director, CX", "Support Team Lead", "Analyst")], [0, 1, 2, 3])
         # LinkedIn's own list of people at the employer comes first, and a fitting title there ends the search.
         self.write("people.json", {})
@@ -541,9 +542,12 @@ class AgentRunTest(unittest.TestCase):
                 return transform({"elements": [
                     {"linkedinUrl": "https://www.linkedin.com/in/junior", "name": "Bo", "position": "Revenue Operations Manager at Fig"},
                     {"linkedinUrl": "https://www.linkedin.com/in/head", "name": "Ada", "position": "VP Revenue Operations | Fig"}]})
+            if endpoint == t.COMPANY:  # The employer line for the owner it found.
+                return None
             if endpoint != t.PROFILE:
                 raise AssertionError("LinkedIn already named a fitting colleague.")
-            return transform(profile([{"position": "VP Revenue Operations", "companyName": "Fig"}], url=params["url"]))
+            return transform(profile([{"position": "VP Revenue Operations", "companyName": "Fig",
+                                       "companyLinkedinUrl": "https://www.linkedin.com/company/fig"}], url=params["url"]))
 
         jobs = json.loads((self.project / "jobs.json").read_text())
         jobs["J001"]["company_url"] = "https://www.linkedin.com/company/fig"
@@ -578,7 +582,54 @@ class AgentRunTest(unittest.TestCase):
         entry = json.loads((self.project / "people.json").read_text())["J001"]
         # The analyst's employer, "Fig Labs", is the ad's "Fig" because the ad spells it out; their profile gives the page.
         self.assertEqual(asked, [(page, "Head of Revenue Operations")])
-        self.assertEqual((entry["profile_url"], entry["identity_basis"]), ("https://www.linkedin.com/in/head", "named owner title"))
+        # Neither the ad nor its board named the employer's page or website, so the match rests on the name.
+        self.assertEqual((entry["profile_url"], entry["identity_basis"]),
+                         ("https://www.linkedin.com/in/head", "named owner title; employer matched by name only"))
+
+    def test_an_owner_at_another_company_with_the_same_name_is_skipped(self):
+        # The board names the employer's website. LinkedIn names each candidate's employer and its website.
+        self.write("jobs.json", {"J001": {"id": "J001", "url": "https://jobs.ashbyhq.com/tacit/1", "company": "Tacit", "title": "Engineer",
+                                          "published_on": "2026-10-01", "text": "Tacit is hiring. You will own our agent tooling.",
+                                          "website": "https://tacit.ai"}})
+        self.write("job-grades.json", {"J001": {"verdict": "mandate", "fit": "strong", "quote": "You will own our agent tooling",
+                                                "why": "Assigns the tooling.", "owner_titles": ["CTO"]}})
+        work = {"title": "CTO", "company": {"name": "Tacit"}, "dates": {"from": "2024"}}
+        pages = {"labs": ("https://www.linkedin.com/company/tacit-labs", "https://tacitlabs.co/"),
+                 "real": ("https://www.linkedin.com/company/tacit-ai", "https://www.tacit.ai/")}
+        looked_up = []
+
+        def call(endpoint, params, transform):
+            if endpoint == t.SEMANTIC_PEOPLE:
+                return transform({"results": [{"url": f"https://www.linkedin.com/in/{who}", "title": "",
+                                               "entities": [{"properties": {"workHistory": [work]}}]} for who in candidates]})
+            if endpoint == t.BUYER_WEB:
+                return transform({"organic": []})
+            if endpoint == t.COMPANY:
+                site = next(site for page, site in pages.values() if page == params["url"])
+                return transform({"element": {"linkedinUrl": params["url"], "website": site, "name": "Tacit"}})
+            who = params["url"].rsplit("/", 1)[-1]
+            looked_up.append(who)
+            return transform(profile([{"position": "CTO", "companyName": "Tacit", "companyLinkedinUrl": pages[who][0]}],
+                                     url=params["url"]))
+
+        candidates = ["labs", "real"]
+        pudding.job_contacts(self.project, call, 4)
+        entry = json.loads((self.project / "people.json").read_text())["J001"]
+        self.assertEqual(looked_up, ["labs", "real"])
+        self.assertEqual((entry["profile_url"], entry["identity_basis"]), ("https://www.linkedin.com/in/real", "named owner title"))
+        # When every candidate works somewhere else with this name, the ad is held and says why.
+        self.write("people.json", {})
+        candidates, looked_up[:] = ["labs"], []
+        pudding.job_contacts(self.project, call, 4)
+        entry = json.loads((self.project / "people.json").read_text())["J001"]
+        self.assertIsNone(entry["verified"])
+        self.assertIn("another company called Tacit", entry["hold"])
+        # A page named exactly as the board's website keeps its candidate when LinkedIn gives a redirect as the website.
+        redirect = {"company_url": "https://www.linkedin.com/company/tacit"}
+        pages["redirect"] = (redirect["company_url"], "https://to.tct.to/linkedin")
+        self.assertEqual(pudding.employer_check(call, {"website": "https://tacit.ai"}, redirect), "name")
+        self.assertEqual(pudding.site_key("https://www.fig.co.uk/jobs"), "fig.co.uk")
+        self.assertEqual(pudding.site_key("https://careers.vega-alts.com"), "vega-alts.com")
 
     def test_people_called_the_company_name_do_not_crowd_out_its_staff(self):
         self.write("jobs.json", {"J001": {"id": "J001", "url": "https://jobs.ashbyhq.com/marlow/1", "company": "Marlow", "title": "Ops Lead",
@@ -612,7 +663,8 @@ class AgentRunTest(unittest.TestCase):
         pudding.job_contacts(self.project, two_jobs, 4)
         second = json.loads((self.project / "people.json").read_text())["J001"]["verified"]
         self.assertEqual((second["role"], second["company"], second["other_roles"]), ("COO", "Marlow", ["Head of AI, Marlow Teach"]))
-        self.assertEqual((entry["verified"]["role"], entry["identity_basis"]), ("Cofounder & CEO", "company leader, not the named owner"))
+        self.assertEqual((entry["verified"]["role"], entry["identity_basis"]),
+                         ("Cofounder & CEO", "company leader, not the named owner; employer matched by name only"))
         self.assertEqual(len(looked_up), 7)  # Six strangers cost a lookup each without ending the search early; then it stops.
 
     def test_job_ads_come_from_linkedin_with_the_employer_and_one_ad_each(self):
@@ -869,18 +921,16 @@ class AgentRunTest(unittest.TestCase):
         self.assertIn("Add --project", errors.getvalue())
         self.assertIn("not a run folder", errors.getvalue())
 
-    def test_the_cap_only_goes_up_and_not_during_an_unsettled_lookup(self):
+    def test_the_cap_only_goes_up_and_an_unsettled_lookup_keeps_its_reservation(self):
         with self.assertRaisesRegex(ValueError, "can only be raised"):
             pudding.raise_cap(self.project, "0.50")
         (self.project / "ledger").mkdir()
         run = {"plan": {"budget_micro": 1_000_000}, "calls": {"a": {"status": "pending", "reserved_micro": 5}}}
         self.write("ledger/treg-run.json", run)
-        with self.assertRaisesRegex(ValueError, "unsettled"):
-            pudding.raise_cap(self.project, "2.00")
-        self.write("ledger/treg-run.json", {**run, "calls": {}})
         with contextlib.redirect_stdout(io.StringIO()):
             pudding.raise_cap(self.project, "2.00")
-        self.assertEqual(json.loads((self.project / "ledger/treg-run.json").read_text())["plan"]["budget_micro"], 2_000_000)
+        saved = json.loads((self.project / "ledger/treg-run.json").read_text())
+        self.assertEqual((saved["plan"]["budget_micro"], saved["calls"]), (2_000_000, run["calls"]))
         self.assertEqual(json.loads((self.project / "project.json").read_text())["budget_micro"], 2_000_000)
 
     def test_credentials_come_from_the_environment_then_the_sign_in_file(self):
@@ -930,6 +980,42 @@ class AgentRunTest(unittest.TestCase):
         self.assertIn("1 lookups were not made", output.getvalue())
         self.assertIn("Spent US$0.002", output.getvalue())
         self.assertNotIn("never-write-this", (self.project / "ledger/treg-run.json").read_text())
+
+    def test_a_lookup_with_no_answer_yet_is_left_for_the_next_run_not_taken_as_empty(self):
+        env, treg, fake = self.paid_step(100_000)
+        answer = fake.request
+
+        def slow(self, path, method, params, headers):
+            if params.get("url") == "slow":
+                raise t.NoAnswer("Treg did not answer in time.")
+            return answer(self, path, method, params, headers)
+
+        output = io.StringIO()
+        with env, treg, mock.patch.object(fake, "request", slow), contextlib.redirect_stdout(output):
+            with pudding.ledger(self.project) as call:
+                self.assertEqual(call(t.PROFILE, {"url": "quick"}, lambda data: "found"), "found")
+                self.assertIsNone(call(t.PROFILE, {"url": "slow"}, lambda data: "found"))
+                # The steps read this as "try again", as they do a lookup the cap refused: verify holds it as CAPPED.
+                self.assertEqual((call.declined(t.PROFILE, {"url": "slow"}), call.refused()), (True, 1))
+                self.assertFalse(call.declined(t.PROFILE, {"url": "quick"}))
+        self.assertIn("1 lookups have not settled", output.getvalue())
+        self.assertNotIn("spend cap was reached", output.getvalue())
+        # The next run sends it again under the same key, and its answer counts.
+        with env, treg, contextlib.redirect_stdout(io.StringIO()), pudding.ledger(self.project) as call:
+            self.assertEqual(call(t.PROFILE, {"url": "slow"}, lambda data: "found"), "found")
+        self.assertEqual(fake.sent.count({"url": "slow"}), 1)
+
+    def test_an_unanswered_company_lookup_is_not_saved_as_known(self):
+        self.write("companies.json", {})
+        call = lambda endpoint, params, transform: None
+        call.declined = lambda endpoint, params: True
+        row = {"company_url": "https://www.linkedin.com/company/fig", "company": "Fig"}
+        with mock.patch.object(pudding, "shortlist_rows", return_value=([row], None, None, {}, None, None)), \
+                mock.patch.object(pudding, "account_key", return_value="fig"), \
+                mock.patch.object(pudding, "load_accounts", side_effect=StopIteration):
+            with self.assertRaises(StopIteration):
+                pudding.accounts(self.project, call)
+        self.assertEqual(json.loads((self.project / "companies.json").read_text()), {})
 
     def test_a_rerun_reuses_paid_lookups(self):
         env, treg, fake = self.paid_step(5000)
@@ -1261,10 +1347,6 @@ class AgentRunTest(unittest.TestCase):
         pudding.raise_cap(self.project, "2.50")
         self.assertEqual(json.loads((self.project / "project.json").read_text())["budget_micro"], 2_500_000)
         self.assertEqual(json.loads((self.project / "ledger/treg-run.json").read_text())["plan"]["budget_micro"], 2_500_000)
-        self.write("ledger/treg-run.json", {"plan": {"budget_micro": 2_500_000}, "org": "o", "id": "r", "calls": {
-            "a": {"status": "pending", "reserved_micro": 5_000}}})
-        with self.assertRaisesRegex(ValueError, "still unsettled"):
-            pudding.raise_cap(self.project, "3.00")
         self.assertIsNone(pudding.employer_record(company, page + "-other"))
         self.assertIsNone(pudding.employer_record({"element": {"linkedinUrl": page, "name": "Fig"}}, page)["url"])
         self.assertEqual(pudding.employer_line({"employees": 1200, "industry": "", "about": "Freight."}), "1,200 people on LinkedIn · Freight.")

@@ -1691,6 +1691,8 @@ def work_email(call, profile, person):
     company_url = person.get("company_url")
     if not company_url:
         role = current_role(call(t.PROFILE, {"url": profile}, slim_profile), profile) or {}
+        if not role and capped(t.PROFILE, {"url": profile}):
+            return cap
         company_url = role.get("company_url") if same_employer(role.get("company") or "", person["company"]) else None
     if not company_url or compact(person["company"]) in GENERIC_EMPLOYER:
         return {"status": "employer has no LinkedIn page to confirm a domain"}

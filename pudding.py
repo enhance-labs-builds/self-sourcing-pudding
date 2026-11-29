@@ -851,7 +851,8 @@ def outcomes(project, path, others=()):
             continue
         ranked = ORDER.get(heading, ())
         table.sort(key=lambda item: (ranked.index(item[0]) if item[0] in ranked else 0, -totals[item[1]], item[0]))
-        name = lambda value: value.replace("|", "\\|").replace("`", "'") if heading == "Search" else value
+        # A search is text the plan carries from run to run. It is neutralised by the rule the shortlist's tables use.
+        name = lambda value: re.sub(r"[|\[\]]", r"\\\g<0>", terminal_text(value)).replace("<", "&lt;").replace("`", "'")
         lines += [f"## {heading}", "", " | ".join(["|", "People", *(label.capitalize() for label in labels)]) + " |",
                   "|---|---|" + "---|" * len(labels)]
         lines += [" | ".join([f"| {name(value)}", str(totals[cut]), *(cell(cut, label) for label in labels)]) + " |" for value, cut in table]

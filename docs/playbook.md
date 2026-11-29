@@ -143,7 +143,7 @@ The file is a CSV the user exports, with a header row and one row per person the
 
 Keep the file with the run folders, outside any repository. Do not open or print it: it names people and how they responded, and `outcomes` reads it for you.
 
-`outcomes.md` has one table each for fit, how the person was found, the age of their post, their role level, their company's size, your markets, their place on the shortlist, and the search that found them. Each row shows how many people it holds and how many ended at each outcome. It holds counts, and no names.
+`outcomes.md` has one table each for fit, how the person was found, the age of their post, their role level, their company's size, the user's markets, their place on the shortlist, and the search that found them. Each row shows how many people it holds and how many ended at each outcome. It holds counts, and no names.
 
 - **It only counts.** It changes no grade and no order.
 - **Small numbers say little.** A row with fewer than 20 people shows no percentage. Say so when you report it, and compare only rows that have one.

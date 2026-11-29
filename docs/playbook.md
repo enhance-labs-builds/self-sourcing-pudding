@@ -121,7 +121,7 @@ python3 pudding.py --project ~/pudding-runs/acme/2026-11-17 start https://exampl
 `--previous` makes this a follow-up. Pudding then:
 
 - copies last time's `plan.json`, with the user's target customers and markets, so you revise a plan instead of writing one and ask nothing again;
-- writes `feedback.md`: what the reviewer said yes and no to, and what each search found last time;
+- writes `feedback.md`: what the reviewer said yes and no to, what each search found last time, and the counts from `outcomes` if the user ran it;
 - reads only posts since the last run, with two days' overlap;
 - leaves out every post and employer already read, and everyone already shown;
 - keeps the same suppression list, unless you pass a new one;
@@ -130,6 +130,25 @@ python3 pudding.py --project ~/pudding-runs/acme/2026-11-17 start https://exampl
 Read `feedback.md` first. Keep the searches that found people. Replace the ones that found none with new angles, so about a third of the plan is new each run. Lean towards people like the reviewer's yes answers. Then run the steps as usual. A follow-up starts from searches that already worked, so it needs no further search rounds, and there is less to read: stop when the stop rule in "Search and read" says, and at 480 authors in any case.
 
 Name each run folder by date inside one folder for the company, and use the latest one as `--previous`. Report who is new this run, not the running total.
+
+### What happened after contact
+
+The user knows who responded once they have contacted people. `outcomes` counts that against what each run knew beforehand. It costs nothing, and it runs only when the user gives you the file.
+
+```sh
+python3 pudding.py --project ~/pudding-runs/acme/2026-11-17 outcomes ~/pudding-runs/acme/sent.csv --with ~/pudding-runs/acme/2026-11-*
+```
+
+The file is a CSV the user exports, with a header row and one row per person they contacted: the person's LinkedIn profile link in any column, and one column called `outcome`. The user chooses the words, six at most, such as `replied`, `met` and `bought`. Each person has one outcome, the furthest they got, and an empty one means no response yet. `--with` adds the other run folders those people came from. Pudding writes to none of them.
+
+Keep the file with the run folders, outside any repository. Do not open or print it: it names people and how they responded, and `outcomes` reads it for you.
+
+`outcomes.md` has one table each for fit, how the person was found, the age of their post, their role level, their company's size, the user's markets, their place on the shortlist, and the search that found them. Each row shows how many people it holds and how many ended at each outcome. It holds counts, and no names.
+
+- **It only counts.** It changes no grade and no order.
+- **Small numbers say little.** A row with fewer than 20 people shows no percentage. Say so when you report it, and compare only rows that have one.
+- **Show the user, then stop.** What counts as a good outcome is theirs to decide. Change `buyer` or how you grade only when the user tells you to. Never change `markets` from this report: they are the user's answer to a question, as in step 1.
+- **Searches.** The next run's `feedback.md` lists the same counts for the searches still in the plan. Keep or replace a search by what it found, as before. Use its outcomes only once it has 20 people.
 
 ## 2. Search and read
 
@@ -401,4 +420,5 @@ python3 pudding.py --project DIR shortlist
 - LinkedIn and X search, LinkedIn comments, X replies and quote posts, job ads on LinkedIn and the major employer boards.
 - Quote posts need a metered read-only X connection on the Treg team. Without one they are skipped.
 - Pudding finds and verifies people. It sends nothing.
+- `outcomes` reads a file the user exports. Pudding connects to no outreach tool or CRM.
 - Real names and posts stay in the project folder. Keep it out of any repository.

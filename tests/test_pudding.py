@@ -1049,6 +1049,129 @@ class AgentRunTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already has files"):
             pudding.start(busy, "https://example.com", "1.00", None)
 
+    def outcome_run(self, folder, count, created="2026-11-10", query=None, found_by=None):
+        """A run folder with `count` verified people, two strong then the rest look, the first two chief executives."""
+        posts, query = {}, query or PLAN["linkedin_queries"][0]
+        pudding.add_posts(posts, [{**POST, "author": f"Person {n}", "profile": f"https://www.linkedin.com/in/p{n}",
+                                   "url": POST["url"].replace("0001", f"{n + 1:04d}")} for n in range(count)], query)
+        for post in posts.values():
+            post["found_by"] = found_by or post["found_by"]
+        write = lambda name, value: (folder / name).write_text(json.dumps(value), encoding="utf-8")
+        folder.mkdir(exist_ok=True)
+        write("project.json", {"url": "https://example.com/", "budget_micro": 1_000_000, "window_days": 45, "created": created})
+        write("plan.json", PLAN)
+        write("posts.json", posts)
+        write("grades.json", {key: {"verdict": "prospect", "fit": "strong" if n < 2 else "look", "why": "Own team.",
+                                    "quote": "We switched off Tool1 in March."} for n, key in enumerate(posts)})
+        write("people.json", {key: {"channel": "linkedin", "source_url": post["url"], "hold": None, "profile_url": post["profile"],
+                                    "verified": {"name": post["author"], "role": "CEO" if n < 2 else "Engineer", "company": f"Firm {n}",
+                                                 "role_basis": "current role", "other_roles": []}}
+                              for n, (key, post) in enumerate(posts.items())})
+        return query
+
+    def count_outcomes(self, text, *others, project=None):
+        sheet, output = (project or self.project) / "sent.csv", io.StringIO()
+        sheet.write_text(text, encoding="utf-8")
+        with contextlib.redirect_stdout(output):
+            pudding.outcomes(project or self.project, sheet, list(others))
+        return ((project or self.project) / "outcomes.md").read_text(), output.getvalue()
+
+    def test_outcomes_count_each_person_once_under_what_the_run_knew(self):
+        query = self.outcome_run(self.project, 5)
+        report, said = self.count_outcomes(
+            "Name,LinkedIn,Outcome\n"
+            "A,https://www.linkedin.com/in/p0/,\n"
+            "B,https://uk.linkedin.com/in/P1?trk=x,Met\n"
+            "C,https://www.linkedin.com/in/p2.,replied\n"
+            "D,https://www.linkedin.com/in/p3,Replied \n"
+            "D again,https://www.linkedin.com/in/p3,\n"  # A second row for one person never blanks the first.
+            "E,https://www.linkedin.com/in/someone-else,replied\n"
+            "F,no link here,replied\n", self.project / "not-a-run", self.project)
+        self.assertIn("4 people from your file are on these runs' shortlists: 1 met, 2 replied, 1 with no outcome yet.", report)
+        for row in ("| | People | Met | Replied |", "| strong | 2 | 1 | 0 |", "| look | 2 | 0 | 2 |", "| executive or head | 2 | 1 | 0 |",
+                    "| everyone else | 2 | 0 | 2 |", f"| {query} | 4 | 1 | 2 |", "## Place on the shortlist"):
+            self.assertIn(row, report)
+        self.assertNotIn("%", report)  # Four people are too few for a percentage.
+        self.assertNotIn("## Market", report)  # The plan names no markets.
+        for line in ("4 of the 5 people in the file", "1 were not found on a shortlist", "1 rows had no LinkedIn profile link",
+                     "1 of the --with paths are not run folders"):
+            self.assertIn(line, said)
+
+    def test_outcomes_span_runs_without_touching_them_and_show_a_share_once_there_are_enough(self):
+        older = self.project / "older"
+        query = self.outcome_run(older, 24, created="2026-11-03", found_by=["thread P0001", "thread P0002", "first | `search`"])
+        self.outcome_run(self.project, 5)  # The same five people turn up again a week later.
+        before = {path: path.read_bytes() for path in older.iterdir()}
+        order = [row["profile_url"] for row in pudding.shortlist_rows(older)[0]]
+        people = "".join(f"https://www.linkedin.com/in/p{n},{'replied' if n % 4 == 0 else 'contacted' if n % 4 == 1 else ''}\n" for n in range(24))
+        report, _ = self.count_outcomes("LinkedIn;Outcome\n" + people.replace(",", ";"), older)
+        # Everyone is counted once, in the older run that found them first, and once per search however many threads found them.
+        self.assertIn("24 people from your file are on these runs' shortlists: 6 replied, 6 contacted, 12 with no outcome yet.", report)
+        self.assertIn("| replies to a post you graded | 24 | 6 (25%) | 6 (25%) |", report)
+        self.assertIn("| first \\| 'search' | 24 | 6 (25%) | 6 (25%) |", report)  # A search can't break its table row.
+        self.assertIn("| | People | Replied | Contacted |\n", report)
+        self.assertIn("| look | 22 | 5 (23%) | 5 (23%) |", report)  # An outcome the user calls "contacted" is a column like any other.
+        self.assertNotIn(PLAN["linkedin_queries"][0], report)
+        # Nothing is written to the other run, and its order is as it was.
+        self.assertEqual({path: path.read_bytes() for path in older.iterdir()}, before)
+        self.assertEqual([row["profile_url"] for row in pudding.shortlist_rows(older)[0]], order)
+        self.assertEqual({path.name for path in self.project.iterdir()} - {"older"},
+                         {"project.json", "plan.json", "posts.json", "grades.json", "people.json", "sent.csv", "outcomes.md", "outcomes.json"})
+        # With no outcomes at all the tables still hold together.
+        report, _ = self.count_outcomes("LinkedIn,Outcome\nhttps://www.linkedin.com/in/p0,\n")
+        self.assertIn("1 people from your file are on these runs' shortlists, 1 with no outcome yet.", report)
+        self.assertIn("| | People |\n|---|---|\n| strong | 1 |", report)
+
+    def test_the_next_runs_feedback_shows_outcomes_for_the_searches_still_planned(self):
+        query = self.outcome_run(self.project, 5)
+        self.count_outcomes("LinkedIn,Outcome\nhttps://www.linkedin.com/in/p0,replied\nhttps://www.linkedin.com/in/p1,\n")
+        earlier, folder = self.project, tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.project = Path(folder.name)
+        self.write("project.json", {"url": "https://example.com/", "budget_micro": 1, "window_days": 45, "created": "2026-11-11"})
+        pudding.carry_over(self.project, earlier)
+        feedback = (self.project / "feedback.md").read_text()
+        self.assertIn(f"- `{query}`: 5 posts, 5 prospects, 5 on the shortlist\n", feedback)  # What it found is unchanged.
+        self.assertIn(f"## What happened after contact\n\nThe user recorded this with `outcomes`, across 1 runs.", feedback)
+        self.assertIn("Change who the plan targets only when the user says so.", feedback)
+        self.assertIn(f"- `{query}`: of 2 people, 1 replied\n", feedback)
+        self.assertEqual(feedback.count(": of "), 1)  # A search nobody was contacted from has no line.
+        # A damaged or older outcomes.json is left out, and the run still starts.
+        for damaged in ([], {"searches": {query: 3}, "labels": ["replied"]}, {"searches": {query: {"contacted": "2"}}, "labels": []}):
+            (earlier / "outcomes.json").write_text(json.dumps(damaged))
+            pudding.carry_over(self.project, earlier)
+            self.assertNotIn("What happened after contact", (self.project / "feedback.md").read_text())
+
+    def test_an_outcomes_file_that_cannot_be_counted_says_what_it_needs(self):
+        self.outcome_run(self.project, 5)
+        link = "https://www.linkedin.com/in/p0"
+        for text, error in ((f"LinkedIn\n{link}\n", "one column called outcome"),
+                            (f"LinkedIn,Status\n{link},active\n", "one column called outcome"),  # A CRM's Status is not guessed at.
+                            (f"LinkedIn,Outcome,outcome\n{link},a,b\n", "one column called outcome"),
+                            ("", "one column called outcome"),
+                            ("Outcome\nreplied\n", "no LinkedIn profile links"),
+                            ("LinkedIn,Outcome\n" + "".join(f"https://www.linkedin.com/in/p{n},o{n}\n" for n in range(7)), "six or fewer"),
+                            ("LinkedIn,Outcome\nhttps://www.linkedin.com/in/nobody,replied\n", "None of the people")):
+            with self.assertRaisesRegex(ValueError, error):
+                self.count_outcomes(text)
+        (self.project / "sent.csv").write_bytes("LinkedIn,Outcome\n".encode("utf-16"))
+        with self.assertRaisesRegex(ValueError, "could not be read as a CSV"):
+            pudding.outcomes(self.project, self.project / "sent.csv")
+        # The user's words are kept to plain words, so they can't carry markup into the report.
+        found, labels, _ = pudding.outcome_file(self.write_text("LinkedIn,Outcome\n" + link + ',"<img src=x> [a](b) | `met`"\n'
+                                                                "https://www.linkedin.com/in/josé-x,ok\n"))
+        self.assertEqual((labels, sorted(found)), (["img src x a b met", "ok"], ["https://www.linkedin.com/in/jos%c3%a9-x", link]))
+        # This run's own files being broken is said plainly, not reported as nobody found.
+        (self.project / "grades.json").write_text("{")
+        with self.assertRaises(ValueError) as caught:
+            self.count_outcomes(f"LinkedIn,Outcome\n{link},replied\n")
+        self.assertNotIn("None of the people", str(caught.exception))
+
+    def write_text(self, text):
+        path = self.project / "sent.csv"
+        path.write_text(text, encoding="utf-8")
+        return path
+
     def test_a_second_run_skips_people_already_seen_and_learns_from_answers(self):
         posts = {}
         other = {**POST, "author": "Bo New", "profile": "https://www.linkedin.com/in/bo", "url": POST["url"].replace("0001", "0005")}

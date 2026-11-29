@@ -113,7 +113,7 @@ Pudding's code enforces these. They hold whichever agent runs it.
 | Recipient | What it receives |
 | --- | --- |
 | Treg and [its data providers](#treg-and-data-sources) | The searches, names and profile links Pudding looks up. |
-| Your agent's model provider | The posts, names and quotes your agent reads. |
+| Your agent's model provider | The posts, names and quotes your agent reads. With `outcomes`, the counts in its report. The playbook tells your agent not to open your file. |
 | Websites | A request from your computer for your own site, each job ad, and any site linked from an X author's profile. |
 | Your LinkedIn and X accounts | Nothing. Pudding never signs in to them. |
 
@@ -121,7 +121,7 @@ Pudding's code enforces these. They hold whichever agent runs it.
 
 **Prompt injection.** A stranger's post can contain text written to manipulate an AI. Pudding labels and cleans that text, and no filter can stop a model from being fooled. Three controls limit the damage: start your agent in an empty folder, approve each command yourself, and keep your Treg balance small.
 
-**Outreach.** Pudding reads public posts and contacts nobody. Platform terms and the privacy law where you and your prospects live, such as GDPR, decide whether and how you may write to someone. Read the quote and follow the source link before you do. The reason on each row is your agent's own sentence.
+**Outreach.** Pudding reads public posts and contacts nobody. Platform terms and the privacy law where you and your prospects live, such as GDPR, decide whether and how you may write to someone. Read the quote and follow the source link before you do. The reason on each row is your agent's own sentence. If you use `outcomes`, your file of who responded is personal data under the same laws. Keep it with your run folders, outside any repository.
 
 See [SECURITY.md](SECURITY.md) to report a vulnerability.
 
@@ -156,6 +156,8 @@ Pudding reads posts from the last 30 days and job ads from the last 90. On our r
 ### Output
 
 Each run writes `shortlist.md` and `shortlist.csv` to its folder. Each CSV row holds the person's name, role, company, company size, industry, country, web domain, location, LinkedIn link and X handle; the quote, its source and date; the search that found them; the run date; their account grade and why, their reach, and whether they are in your target markets; and your answer. Rows come best first. The email step adds work email. Filter on `fit`, `market` and `your_answer`, and match against your CRM on `profile_url`. For an outreach tool, map `profile_url`, `first_name`, `last_name`, `company` and `work_email`, and bring `quote` and `source_url` as custom fields.
+
+The optional `outcomes` step writes `outcomes.md` to the run folder. It holds counts of what happened after you contacted people, and no names.
 
 ### Suppression lists
 
@@ -196,6 +198,7 @@ Your agent runs these from [the playbook](docs/playbook.md).
 | `enrich` | Find work email for your yes answers. `--all` covers everyone worth contacting. |
 | `budget USD` | Raise this run's cap. |
 | `status` | Show the counts and spend. |
+| `outcomes FILE` | Optional. Count what happened after you contacted people, against what each run knew about them. Free. `--with DIR…` adds other run folders. |
 
 ## Development
 

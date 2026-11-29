@@ -22,7 +22,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote as url_quote, unquote, urljoin, urlsplit
 
 import job_board
 import treg as t
@@ -306,21 +306,16 @@ def carry_over(project, previous):
         lines += ["", "## What each search found last time", "",
                   "plan.json is last time's plan. Keep the searches that found people, and replace the ones that found none "
                   "with new angles: about a third of the plan should be new each run.", ""]
-        after = read(previous / "outcomes.json", {})  # What happened after contact, if the user recorded it with `outcomes`.
-        heard = lambda query: (tally := (after.get("searches") or {}).get(query)) and (
-            f"; of {tally['contacted']} contacted, " + (", ".join(f"{tally.get(label, 0)} {label}" for label in after["labels"]) or "no outcome yet"))
-        if after.get("searches"):
-            lines += ["Where a search's people were contacted, the line ends with what happened, as you recorded it with `outcomes`.", ""]
         for name in ("linkedin_queries", "x_queries"):
             ranked = sorted(plan.get(name, []), key=lambda query: (-found(query, {"prospect"}), -found(query, None)))
             lines += [f"- `{query}`: {found(query, None)} posts, {found(query, {'prospect'})} prospects, "
-                      f"{sum(query in posts[key].get('found_by', []) for key in shown if key in posts)} on the shortlist"
-                      + (heard(query) or "") for query in ranked]
+                      f"{sum(query in posts[key].get('found_by', []) for key in shown if key in posts)} on the shortlist" for query in ranked]
         jobs, job_grades = read(previous / "jobs.json", {}), read(previous / "job-grades.json", {})
         signal = lambda key: (job_grades.get(key) or {}).get("verdict") == "mandate" if isinstance(job_grades.get(key), dict) else False
         lines += [f"- `{query}` (job ads): {sum(query in job.get('found_by', []) for job in jobs.values())} ads, "
                   f"{sum(query in job.get('found_by', []) and signal(key) for key, job in jobs.items())} graded as a signal"
                   for query in plan.get("job_queries", [])]
+        lines += outcome_lines(previous, [*plan.get("linkedin_queries", []), *plan.get("x_queries", [])])
     save(project / "feedback.md", terminal_text("\n".join([*lines[:3], "", DATA_NOTE, *lines[3:]])) + "\n")  # It quotes strangers' posts.
     # Posts already read and employers whose ads were already read are not read again. An author is: their next post is new.
     if graded_accounts(previous)[0]:  # Last run's company grades, so this run grades only new companies.
@@ -750,58 +745,69 @@ def searches(project):
 
 # Outcomes
 
-OUTCOME_COLUMNS = {"outcome", "result", "status", "stage"}
+ENOUGH = 20  # Fewer people than this in a row is too few for a percentage.
 AGES = ("0 to 3 days", "4 to 7 days", "8 to 14 days", "15 days or more", "no date")
 LEVELS = ("executive or head", "director", "manager or lead", "everyone else")
 SIZES = ((10, "1 to 10 people"), (50, "11 to 50"), (200, "51 to 200"), (1000, "201 to 1,000"))
 
 
 def outcome_file(path):
-    """Read what happened to each person contacted: {profile: outcome}. An empty outcome means nothing happened yet."""
-    with path.open(encoding="utf-8-sig", newline="") as file:
-        rows = list(csv.reader(file))
+    """Read what happened to each person contacted: {profile: outcome}. An empty outcome means no response yet."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+        first = text.split("\n", 1)[0]
+        rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=max(",;\t", key=first.count)))
+    except (UnicodeError, csv.Error) as error:
+        raise ValueError("The file could not be read as a CSV. Export it as CSV in UTF-8 and try again.") from error
     head = [cell.strip().casefold() for cell in rows[0]] if rows else []
-    column = next((index for index, cell in enumerate(head) if cell in OUTCOME_COLUMNS), None)
-    if column is None:
-        raise ValueError("The file needs a header row with a column called outcome. Each row is one person you contacted: "
-                         "their LinkedIn profile link, and what happened in your own words, such as replied. "
+    if head.count("outcome") != 1:
+        raise ValueError("The file needs a header row with one column called outcome. Each row is one person you contacted: "
+                         "their LinkedIn profile link, and what happened in your own words. "
                          "Leave the outcome empty for no response yet.")
-    found, unread = {}, 0
+    column, found, unread = head.index("outcome"), {}, 0
     for row in rows[1:]:
-        profile = next((link for cell in row for slug in re.findall(r"linkedin\.com/in/([\w%.-]+)", cell, re.I)
-                        if (link := t.linkedin_profile("https://www.linkedin.com/in/" + slug))), None)
-        if profile:
-            # The user's own word for what happened, made safe to sit in a table cell.
-            found[profile] = " ".join(re.sub(r"[|`\\]", " ", row[column] if column < len(row) else "").split()).casefold()[:40]
-        else:
+        slugs = (url_quote(unquote(slug.rstrip(".")), safe="%") for cell in row for slug in re.findall(r"linkedin\.com/in/([\w%.-]+)", cell, re.I))
+        profile = next((link for slug in slugs if (link := t.linkedin_profile("https://www.linkedin.com/in/" + slug))), None)
+        # The user's own word for what happened, kept to plain words so it can sit in a table.
+        label = " ".join(re.sub(r"[^\w' -]", " ", row[column] if column < len(row) else "").split()).casefold()[:40]
+        if not profile:
             unread += bool("".join(row).strip())
+        elif label or profile not in found:  # A second row for one person never blanks what the first said.
+            found[profile] = label
     labels = list(dict.fromkeys(label for label in found.values() if label))
     if len(labels) > 6:
-        raise ValueError(f"The file has {len(labels)} different outcomes. Use six or fewer, such as accepted, replied and signed up, "
-                         "so the report has something to count.")
+        raise ValueError(f"The file has {len(labels)} different outcomes. Use six or fewer.")
     return found, labels, unread
 
 
 def outcome_cuts(row, position):
-    """The facts Pudding holds about one shortlist row, as (heading, value) pairs to count outcomes under."""
+    """The facts a run held about one shortlist row, as (heading, value) pairs to count outcomes under."""
     try:
         age = (date.fromisoformat(row["run_date"]) - date.fromisoformat(row["published_on"])).days
         age = AGES[0 if age <= 3 else 1 if age <= 7 else 2 if age <= 14 else 3]
     except ValueError:
         age = AGES[4]
     size = row.get("company_size")
-    cuts = [("Fit", row["fit"]), ("Found through", row["kind"] + (" on X" if row["channel"] == "x" else "")),
-            ("Age of the post or ad when the run found it", age), ("Role", LEVELS[seniority(row["role"])]),
-            ("Company size", next((label for limit, label in SIZES if size <= limit), "over 1,000") if isinstance(size, int) else "unknown"),
-            *([("Place on the shortlist", position)] if position else [])]
+    cuts = {("Fit", row["fit"]), ("Found through", row["kind"] + (" on X" if row["channel"] == "x" else "")),
+            ("Age of the post or ad when the run found it", age), ("Role level", LEVELS[seniority(row["role"])]),
+            ("Company size", next((label for limit, label in SIZES if size <= limit), "over 1,000") if isinstance(size, int) else "unknown")}
+    if position:
+        cuts.add(("Place on the shortlist", position))
     if row.get("market"):
-        cuts.append(("Market", {"target": "your target markets", "next": "your next markets", "other": "elsewhere",
-                                "unknown": "country unknown"}[row["market"]]))
+        cuts.add(("Market", {"target": "your target markets", "next": "your next markets", "other": "elsewhere",
+                             "unknown": "country unknown"}[row["market"]]))
     for query in filter(None, row["found_by"].split("; ")):
-        # A follow-up names the post or employer it came from, so those are counted together.
-        cuts.append(("Search", "replies to a post you graded" if query.startswith("thread ")
-                     else "the employer follow-up" if query.startswith("employer ") else query))
+        # A follow-up names the post or employer it came from, so those are counted together, and a person once.
+        cuts.add(("Search", "replies to a post you graded" if query.startswith("thread ")
+                  else "the employer follow-up" if query.startswith("employer ") else query))
     return cuts
+
+
+HEADINGS = ("Fit", "Found through", "Age of the post or ad when the run found it", "Role level", "Company size", "Market",
+            "Place on the shortlist", "Search")
+ORDER = {"Fit": FITS, "Age of the post or ad when the run found it": AGES, "Role level": LEVELS,
+         "Place on the shortlist": ("top half", "bottom half"), "Company size": (*(label for _, label in SIZES), "over 1,000", "unknown"),
+         "Market": ("your target markets", "your next markets", "elsewhere", "country unknown")}
 
 
 def outcomes(project, path, others=()):
@@ -809,55 +815,81 @@ def outcomes(project, path, others=()):
     found, labels, unread = outcome_file(path)
     if not found:
         raise ValueError("The file has no LinkedIn profile links. Each row needs the person's profile link.")
-    counts, people, skipped = {}, {}, []
-    for folder in sorted({project.resolve(), *(other.resolve() for other in others)}):  # Dated folders sort oldest first.
+    runs, skipped = [(read(project / "project.json")["created"], project.resolve(), shortlist_rows(project)[0])], []
+    for folder in sorted({other.resolve() for other in others} - {project.resolve()}):
         try:
-            rows = shortlist_rows(folder)[0] if (folder / "project.json").exists() else None
-        except (ValueError, KeyError, OSError):
-            rows = None
-        if rows is None:
+            runs.append((read(folder / "project.json")["created"], folder, shortlist_rows(folder)[0]))
+        except (ValueError, KeyError, TypeError, OSError):
             skipped.append(folder.name)
-            continue
+    totals, ended, people = Counter(), Counter(), {}
+    for _, _, rows in sorted(runs, key=lambda run: (run[0], str(run[1]))):  # Each person is counted once, in the run that found them first.
         for place, row in enumerate(rows):
-            if row["profile_url"] in found and row["profile_url"] not in people:  # Counted once, in the run that found them first.
+            if row["profile_url"] in found and row["profile_url"] not in people:
                 people[row["profile_url"]] = found[row["profile_url"]]
                 # A list of two or three has no halves worth comparing.
                 half = "" if len(rows) < 4 else "top half" if place < (len(rows) + 1) // 2 else "bottom half"
                 for cut in outcome_cuts(row, half):
-                    tally = counts.setdefault(cut, Counter())
-                    tally["contacted"] += 1
-                    tally[found[row["profile_url"]]] += 1
+                    totals[cut] += 1
+                    ended[cut, found[row["profile_url"]]] += 1
     if not people:
         raise ValueError("None of the people in the file are on these runs' shortlists. Add the other run folders with --with.")
-    share = lambda tally, label: f"{tally[label]} ({round(100 * tally[label] / tally['contacted'])}%)"
-    order = {"Fit": FITS, "Age of the post or ad when the run found it": AGES, "Role": LEVELS, "Place on the shortlist": ("top half", "bottom half"),
-             "Company size": (*(label for _, label in SIZES), "over 1,000", "unknown")}
+
+    def cell(cut, label):
+        count = ended[cut, label]
+        return f"{count} ({round(100 * count / totals[cut])}%)" if totals[cut] >= ENOUGH else str(count)
+
     lines = ["# What happened after contact", "",
-             f"{len(people)} people from your file are on these runs' shortlists" + (
-                 ": " + ", ".join(f"{sum(value == label for value in people.values())} {label}" for label in labels) + "." if labels else "."),
-             "Each table counts them by something the run knew before anyone was contacted, so you can see what went with a response. "
-             "Pudding only counts: it changes no ranking. A row with fewer than 20 people is too few to read much into.", ""]
-    for heading in dict.fromkeys(heading for heading, _ in counts):
-        table = [(value, tally) for (name, value), tally in counts.items() if name == heading]
-        ranked = order.get(heading)
-        table.sort(key=lambda item: (ranked.index(item[0]) if ranked and item[0] in ranked else 0, -item[1]["contacted"], item[0]))
-        lines += [f"## {heading}", "", "| | Contacted | " + " | ".join(label.capitalize() for label in labels) + " |",
+             f"{len(people)} people from your file are on these runs' shortlists"
+             + (": " + ", ".join(f"{sum(value == label for value in people.values())} {label}" for label in labels) if labels else "")
+             + f", {sum(not value for value in people.values())} with no outcome yet.",
+             "Each table counts them by something the run knew before anyone was contacted. Each person is counted once, under the "
+             f"outcome in your file. Pudding only counts: it changes no grade and no order. A row with fewer than {ENOUGH} people "
+             "shows counts without a percentage, because it is too few to compare.", ""]
+    for heading in HEADINGS:
+        table = [(cut[1], cut) for cut in totals if cut[0] == heading]
+        if not table:
+            continue
+        ranked = ORDER.get(heading, ())
+        table.sort(key=lambda item: (ranked.index(item[0]) if item[0] in ranked else 0, -totals[item[1]], item[0]))
+        name = lambda value: value.replace("|", "\\|").replace("`", "'") if heading == "Search" else value
+        lines += [f"## {heading}", "", " | ".join(["|", "People", *(label.capitalize() for label in labels)]) + " |",
                   "|---|---|" + "---|" * len(labels)]
-        lines += [f"| {f'`{value}`' if heading == 'Search' else value} | {tally['contacted']} | "
-                  + " | ".join(share(tally, label) for label in labels) + " |" for value, tally in table]
+        lines += [" | ".join([f"| {name(value)}", str(totals[cut]), *(cell(cut, label) for label in labels)]) + " |" for value, cut in table]
         lines.append("")
     save(project / "outcomes.md", terminal_text("\n".join(lines)) + "\n")
-    # The next run's feedback.md shows these beside each search.
-    t.atomic_json(project / "outcomes.json", {"labels": labels, "searches": {
-        value: dict(tally) for (name, value), tally in counts.items() if name == "Search"}})
+    # The next run's feedback.md shows these for the searches still in the plan.
+    t.atomic_json(project / "outcomes.json", {"labels": labels, "runs": len(runs), "searches": {
+        terminal_text(cut[1]): {"contacted": totals[cut], "ended": {label: ended[cut, label] for label in labels}}
+        for cut in totals if cut[0] == "Search"}})
     print(terminal_text(f"{len(people)} of the {len(found)} people in the file are on these runs' shortlists. Read {project / 'outcomes.md'}."))
     if len(found) > len(people):
         print(f"{len(found) - len(people)} were not found on a shortlist. If they came from other runs, add those folders with --with.")
     if unread:
         print(f"{unread} rows had no LinkedIn profile link and were not counted.")
     if skipped:
-        print(terminal_text(f"{len(skipped)} folders could not be read as runs and were left out: " + ", ".join(skipped[:6])
-                            + (" and more." if len(skipped) > 6 else ".")))
+        print(terminal_text(f"{len(skipped)} of the --with paths are not run folders Pudding can read, and were left out: "
+                            + ", ".join(skipped[:6]) + (" and more." if len(skipped) > 6 else ".")))
+
+
+def outcome_lines(previous, queries):
+    """For feedback.md: what happened to the people each search found, across the runs the user counted."""
+    after = read(previous / "outcomes.json", {})
+    searches, labels = (after.get("searches"), after.get("labels")) if isinstance(after, dict) else (None, None)
+    if not isinstance(searches, dict) or not isinstance(labels, list):
+        return []
+    rows = []
+    for query in queries:
+        tally = searches.get(query)
+        if isinstance(tally, dict) and isinstance(tally.get("contacted"), int) and isinstance(tally.get("ended"), dict):
+            rows.append(f"- `{query}`: of {tally['contacted']} people, "
+                        + (", ".join(f"{tally['ended'].get(label, 0)} {label}" for label in labels if isinstance(label, str))
+                           or "none has an outcome yet"))
+    if not rows:
+        return []
+    return ["", "## What happened after contact", "",
+            f"The user recorded this with `outcomes`, across {after.get('runs') or 'the'} runs. These are counts of people, and most are small. "
+            f"A search with fewer than {ENOUGH} people tells you nothing yet: keep or replace it by what it found. "
+            "Change who the plan targets only when the user says so.", "", *rows]
 
 
 def show(project, keys):
